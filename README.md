@@ -28,8 +28,9 @@ Open your MacBook lid again (`> 60°` / wake) and Corona:
 # 1. Build the CLI and menu-bar app
 swift build -c release
 
-# 2. Package Corona.app (menu-bar agent with LSUIElement=true)
+# 2. Package Corona.app or a drag-to-Applications .dmg installer
 ./scripts/bundle-app.sh
+./scripts/build-dmg.sh     # outputs dist/Corona-0.1.0-arm64.dmg
 
 # 3. Verify your setup (add --fix to auto-register the Rex host & path-mirror symlink)
 .build/release/corona doctor

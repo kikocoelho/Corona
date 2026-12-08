@@ -19,6 +19,13 @@ cp "$BIN_DIR/CoronaApp" "$MACOS/CoronaApp"
 cp "$BIN_DIR/corona" "$MACOS/corona"
 chmod +x "$MACOS/CoronaApp" "$MACOS/corona"
 
+# Generate native macOS AppIcon.icns
+ICONSET="$DIST/AppIcon.iconset"
+rm -rf "$ICONSET"
+swift "$ROOT/scripts/make-icon.swift" "$ICONSET"
+iconutil -c icns "$ICONSET" -o "$CONTENTS/Resources/AppIcon.icns"
+rm -rf "$ICONSET"
+
 cat > "$CONTENTS/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -28,6 +35,8 @@ cat > "$CONTENTS/Info.plist" <<'PLIST'
     <string>en</string>
     <key>CFBundleExecutable</key>
     <string>CoronaApp</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
     <key>CFBundleIdentifier</key>
     <string>dev.kikocoelho.corona</string>
     <key>CFBundleInfoDictionaryVersion</key>

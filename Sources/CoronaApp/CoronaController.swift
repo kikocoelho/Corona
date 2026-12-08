@@ -27,6 +27,7 @@ public final class CoronaController {
     public var sensorAvailable: Bool = false
     public var hasExternalDisplay: Bool = false
     public var autoHandoffEnabled: Bool = true
+    public var launchAtLoginEnabled: Bool = false
     public var vmStatus: String = "checking…"
     public var vmSize: String = ""
     public var localAgents: [CoronaStatusSnapshot.LocalAgentSummary] = []
@@ -55,7 +56,26 @@ public final class CoronaController {
             ignoreWithExternalDisplay: cfg.ignoreWithExternalDisplay,
             isHandedOff: alreadyInCloud
         )
+        NSApplication.shared.setActivationPolicy(.accessory)
+        LaunchAtLogin.enableOnFirstInstallIfNeeded()
+        self.launchAtLoginEnabled = LaunchAtLogin.isEnabled
         start()
+    }
+
+    public func setLaunchAtLogin(_ enabled: Bool) {
+        do {
+            if enabled {
+                try LaunchAtLogin.enable()
+                appendTimeline(step: "Startup", detail: "Enabled Launch at Login (stays in menu bar)")
+            } else {
+                try LaunchAtLogin.disable()
+                appendTimeline(step: "Startup", detail: "Disabled Launch at Login")
+            }
+            launchAtLoginEnabled = LaunchAtLogin.isEnabled
+        } catch {
+            lastError = error.localizedDescription
+            launchAtLoginEnabled = LaunchAtLogin.isEnabled
+        }
     }
 
     public var menuBarSymbol: String {

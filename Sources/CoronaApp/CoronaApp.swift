@@ -11,9 +11,13 @@ struct CoronaApp: App {
             CoronaPopoverView(controller: controller)
         } label: {
             HStack(spacing: 4) {
-                Image(systemName: controller.menuBarSymbol)
+                Image(nsImage: CoronaIcons.menuBarCrown(dimmed: !controller.autoHandoffEnabled && controller.phase == .local))
                 if controller.phase == .inCloud {
                     Text("Cloud")
+                } else if controller.phase == .handingOver {
+                    Text("↑")
+                } else if controller.phase == .pullingBack {
+                    Text("↓")
                 } else if let angle = controller.lidAngle, angle < 65 {
                     Text("\(Int(angle))°")
                 }
@@ -52,7 +56,13 @@ struct CoronaPopoverView: View {
     }
 
     private var headerSection: some View {
-        HStack {
+        HStack(spacing: 10) {
+            if let appIcon = NSApplication.shared.applicationIconImage {
+                Image(nsImage: appIcon)
+                    .resizable()
+                    .interpolation(.high)
+                    .frame(width: 30, height: 30)
+            }
             VStack(alignment: .leading, spacing: 2) {
                 Text("Corona")
                     .font(.headline)
@@ -132,6 +142,17 @@ struct CoronaPopoverView: View {
                 .toggleStyle(.switch)
                 .controlSize(.small)
                 .font(.subheadline)
+
+            Toggle(
+                "Launch at login (keep in menu bar)",
+                isOn: Binding(
+                    get: { controller.launchAtLoginEnabled },
+                    set: { controller.setLaunchAtLogin($0) }
+                )
+            )
+            .toggleStyle(.switch)
+            .controlSize(.small)
+            .font(.subheadline)
         }
     }
 

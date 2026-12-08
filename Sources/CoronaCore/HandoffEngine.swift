@@ -1,0 +1,522 @@
+import Foundation
+
+public struct HandoffProgress: Sendable {
+    public let elapsedSeconds: Double
+    public let step: String
+    public let detail: String
+
+    public init(elapsedSeconds: Double, step: String, detail: String) {
+        self.elapsedSeconds = elapsedSeconds
+        self.step = step
+        self.detail = detail
+    }
+}
+
+public struct CoronaStatusSnapshot: Codable, Sendable {
+    public let lidAngle: Double?
+    public let hasExternalDisplay: Bool
+    public let vmName: String
+    public let vmStatus: String
+    public let vmSize: String?
+    public let localAgents: [LocalAgentSummary]
+    public let activeHandoff: HandoffState?
+
+    public struct LocalAgentSummary: Codable, Sendable {
+        public let agent: AgentKind
+        public let sessionLabel: String
+        public let blockId: String
+        public let cwd: String
+        public let agentSessionId: String?
+        public let isMidTurn: Bool
+    }
+}
+
+public struct DoctorCheck: Sendable {
+    public let name: String
+    public let ok: Bool
+    public let detail: String
+    public let fixHint: String?
+}
+
+public struct HandOverResult: Sendable {
+    public let dryRun: Bool
+    public let elapsedSeconds: Double
+    public let handedOffSessions: [HandedOffSession]
+    public let skippedReason: String?
+}
+
+public struct PullBackResult: Sendable {
+    public let dryRun: Bool
+    public let elapsedSeconds: Double
+    public let outcomes: [(session: HandedOffSession, gitOutcome: PullBackGitOutcome)]
+    public let vmFinalStatus: String
+}
+
+public struct HandoffEngine: Sendable {
+    public let config: CoronaConfig
+    public let runner: any ProcessRunning
+    public let rex: RexClient
+    public let boxd: BoxdClient
+    public let gitSync: GitSync
+    public let stateURL: URL
+
+    public init(
+        config: CoronaConfig = .load(),
+        runner: any ProcessRunning = SystemProcessRunner(),
+        stateURL: URL = HandoffState.stateURL
+    ) {
+        self.config = config
+        self.runner = runner
+        self.rex = RexClient(binary: config.resolvedRexBinary(), runner: runner)
+        self.boxd = BoxdClient(binary: config.resolvedBoxdBinary(), runner: runner)
+        self.gitSync = GitSync(runner: runner)
+        self.stateURL = stateURL
+    }
+
+    public func status(sensor: LidAngleSensor? = nil) async -> CoronaStatusSnapshot {
+        let angle = sensor?.readAngle()
+        let externalDisplay = DisplayDetector.hasExternalDisplay()
+
+        async let vmInfoTask: BoxdMachineInfo? = try? await boxd.getMachine(config.vmName)
+        async let agentsTask: [DiscoveredAgentPane] = (try? await rex.discoverActiveAgents()) ?? []
+
+        let vmInfo = await vmInfoTask
+        let agents = await agentsTask
+        let activeState = HandoffState.load(from: stateURL)
+
+        return CoronaStatusSnapshot(
+            lidAngle: angle,
+            hasExternalDisplay: externalDisplay,
+            vmName: config.vmName,
+            vmStatus: vmInfo?.status ?? "unreachable",
+            vmSize: vmInfo?.size,
+            localAgents: agents.map {
+                .init(
+                    agent: $0.agent,
+                    sessionLabel: $0.sessionLabel,
+                    blockId: $0.blockId,
+                    cwd: $0.cwd,
+                    agentSessionId: $0.agentSessionId,
+                    isMidTurn: $0.isMidTurn
+                )
+            },
+            activeHandoff: activeState
+        )
+    }
+
+    public func doctor(fix: Bool = false) async -> [DoctorCheck] {
+        var checks: [DoctorCheck] = []
+
+        // 1. Lid sensor
+        let sensor = LidAngleSensor()
+        if let angle = sensor.readAngle() {
+            checks.append(.init(
+                name: "Lid angle sensor",
+                ok: true,
+                detail: String(format: "Available (current angle: %.0f°)", angle),
+                fixHint: nil
+            ))
+        } else {
+            checks.append(.init(
+                name: "Lid angle sensor",
+                ok: false,
+                detail: "Not detected on this Mac (manual 'Hand over now' still works)",
+                fixHint: nil
+            ))
+        }
+        sensor.close()
+
+        // 2. Rex CLI & local server
+        let rexBin = config.resolvedRexBinary()
+        let rexOk = (try? await rex.listSessions()) != nil
+        checks.append(.init(
+            name: "Local Rex server",
+            ok: rexOk,
+            detail: rexOk ? "Connected via \(rexBin)" : "Cannot reach local Rex server (\(rexBin))",
+            fixHint: rexOk ? nil : "Open Rex.app to start the local Rex server."
+        ))
+
+        // 3. Boxd CLI & VM
+        let vmInfo = try? await boxd.getMachine(config.vmName)
+        checks.append(.init(
+            name: "Boxd VM (\(config.vmName))",
+            ok: vmInfo != nil,
+            detail: vmInfo.map { "\($0.status) · \($0.size ?? "") · \($0.ssh ?? config.sshHost)" }
+                ?? "Not found or boxd CLI not authenticated",
+            fixHint: vmInfo == nil ? "Run `boxd auth login` and verify `boxd machine list`." : nil
+        ))
+
+        // 4. Rex host registration for boxd-rex
+        let hosts = (try? await rex.listHosts()) ?? []
+        var hostRegistered = hosts.contains { $0.host.label == config.rexHostLabel }
+        if !hostRegistered && fix && rexOk {
+            try? await rex.addHost(label: config.rexHostLabel, endpoint: "ssh://\(config.sshHost)")
+            let refreshed = (try? await rex.listHosts()) ?? []
+            hostRegistered = refreshed.contains { $0.host.label == config.rexHostLabel }
+        }
+        checks.append(.init(
+            name: "Rex remote host (\(config.rexHostLabel))",
+            ok: hostRegistered,
+            detail: hostRegistered
+                ? "Registered -> ssh://\(config.sshHost)"
+                : "Not registered in `rex hosts`",
+            fixHint: hostRegistered
+                ? nil
+                : "\"\(rexBin)\" hosts add \(config.rexHostLabel) ssh://\(config.sshHost)"
+        ))
+
+        // 5. Optional path-mirror symlink check (only wakes VM if --fix is explicitly passed, or checks if already running)
+        let localHome = FileManager.default.homeDirectoryForCurrentUser.path
+        if vmInfo?.status == "running" || fix {
+            if vmInfo?.status != "running", fix {
+                _ = try? await boxd.ensureRunning(config.vmName)
+                try? await boxd.waitForSSH(sshHost: config.sshHost, timeoutSeconds: 20)
+            }
+            let checkCmd = "test -e \(GitSync.shellQuote(localHome)) && echo OK || echo MISSING"
+            var symlinkOk = (try? await runner.run("ssh", arguments: ["-o", "BatchMode=yes", "-o", "ConnectTimeout=5", config.sshHost, checkCmd], timeoutSeconds: 10))
+                .map { $0.succeeded && $0.stdout.contains("OK") } ?? false
+
+            if !symlinkOk && fix {
+                let parentDir = URL(fileURLWithPath: localHome).deletingLastPathComponent().path
+                let createCmd = "sudo mkdir -p \(GitSync.shellQuote(parentDir)) && sudo ln -sfn \"$HOME\" \(GitSync.shellQuote(localHome))"
+                _ = try? await runner.run("ssh", arguments: ["-o", "BatchMode=yes", config.sshHost, createCmd], timeoutSeconds: 15)
+                symlinkOk = (try? await runner.run("ssh", arguments: ["-o", "BatchMode=yes", config.sshHost, checkCmd], timeoutSeconds: 10))
+                    .map { $0.succeeded && $0.stdout.contains("OK") } ?? false
+            }
+
+            checks.append(.init(
+                name: "Path-mirror symlink (\(localHome))",
+                ok: symlinkOk,
+                detail: symlinkOk
+                    ? "\(localHome) -> /home/boxd present (Claude/Codex JSONL resumes verbatim)"
+                    : "Missing on \(config.vmName)",
+                fixHint: symlinkOk
+                    ? nil
+                    : "ssh \(config.sshHost) 'sudo mkdir -p /Users && sudo ln -sfn \"$HOME\" \(localHome)'"
+            ))
+        } else {
+            checks.append(.init(
+                name: "Path-mirror symlink (\(localHome))",
+                ok: true,
+                detail: "Skipped while \(config.vmName) is \(vmInfo?.status ?? "asleep") (run `corona doctor --fix` to wake & verify)",
+                fixHint: nil
+            ))
+        }
+
+        return checks
+    }
+
+    /// Hands off all active AI coding agent panes in local Rex to `boxd-rex`.
+    public func handOver(
+        dryRun: Bool = false,
+        onProgress: (@Sendable (HandoffProgress) -> Void)? = nil
+    ) async throws -> HandOverResult {
+        let started = Date()
+        func emit(_ step: String, _ detail: String) {
+            onProgress?(HandoffProgress(
+                elapsedSeconds: Date().timeIntervalSince(started),
+                step: step,
+                detail: detail
+            ))
+        }
+
+        if let existing = HandoffState.load(from: stateURL), existing.active {
+            return HandOverResult(
+                dryRun: dryRun,
+                elapsedSeconds: Date().timeIntervalSince(started),
+                handedOffSessions: existing.sessions,
+                skippedReason: "Handoff already active on \(existing.vmName) (\(existing.sessions.count) session(s))."
+            )
+        }
+
+        emit("Discover", "Scanning local Rex panes for active agents…")
+        let discovered = try await rex.discoverActiveAgents()
+        guard !discovered.isEmpty else {
+            return HandOverResult(
+                dryRun: dryRun,
+                elapsedSeconds: Date().timeIntervalSince(started),
+                handedOffSessions: [],
+                skippedReason: "No active Claude/Codex/Gemini/OpenCode panes found in local Rex."
+            )
+        }
+
+        emit("Discover", "Found \(discovered.count) active agent pane(s): " +
+            discovered.map { "\($0.agent.displayName) in \(URL(fileURLWithPath: $0.cwd).lastPathComponent)" }.joined(separator: ", "))
+
+        if dryRun {
+            let preview = discovered.map { pane in
+                HandedOffSession(
+                    agent: pane.agent,
+                    localSessionId: pane.sessionId,
+                    localBlockId: pane.blockId,
+                    remoteSessionId: "dry-run-session",
+                    remoteBlockId: "dry-run-block",
+                    cwd: pane.cwd,
+                    repoRoot: nil,
+                    gitAnchor: nil,
+                    agentSessionId: pane.agentSessionId,
+                    transcriptPath: pane.transcriptPath,
+                    wasMidTurn: pane.isMidTurn
+                )
+            }
+            return HandOverResult(
+                dryRun: true,
+                elapsedSeconds: Date().timeIntervalSince(started),
+                handedOffSessions: preview,
+                skippedReason: nil
+            )
+        }
+
+        // Start waking boxd-rex in parallel with pausing local agents & capturing git anchors!
+        emit("Wake VM", "Waking \(config.vmName) in parallel with local prep…")
+        async let wakeTask: Void = {
+            _ = try await self.boxd.ensureRunning(self.config.vmName)
+            try await self.boxd.waitForSSH(sshHost: self.config.sshHost, timeoutSeconds: 20)
+        }()
+
+        // Capture git anchors & pause local agents so transcripts flush cleanly to disk.
+        var anchors: [String: (repoRoot: String?, anchor: GitAnchor?)] = [:]
+        for pane in discovered {
+            let repoRoot = await gitSync.findRepoRoot(cwd: pane.cwd)
+            let anchor: GitAnchor?
+            if let repoRoot {
+                anchor = try? await gitSync.captureAnchor(repoRoot: repoRoot)
+            } else {
+                anchor = nil
+            }
+            anchors[pane.blockId] = (repoRoot, anchor)
+
+            // Interrupt any active turn and exit the local TUI cleanly so JSONL flushes.
+            if pane.isMidTurn {
+                try? await rex.sendKey(sessionId: pane.sessionId, blockId: pane.blockId, key: "escape")
+                try? await Task.sleep(for: .milliseconds(350))
+            }
+            try? await rex.sendKey(sessionId: pane.sessionId, blockId: pane.blockId, key: "ctrl+c")
+            try? await Task.sleep(for: .milliseconds(250))
+            try? await rex.sendKey(sessionId: pane.sessionId, blockId: pane.blockId, key: "ctrl+d")
+        }
+
+        try await wakeTask
+        emit("Wake VM", "\(config.vmName) awake and answering SSH")
+
+        // Ensure remote path-mirror symlink exists so Claude/Codex paths match verbatim.
+        let localHome = FileManager.default.homeDirectoryForCurrentUser.path
+        let parentDir = URL(fileURLWithPath: localHome).deletingLastPathComponent().path
+        _ = try? await runner.run(
+            "ssh",
+            arguments: [
+                config.sshHost,
+                "test -e \(GitSync.shellQuote(localHome)) || (sudo mkdir -p \(GitSync.shellQuote(parentDir)) && sudo ln -sfn \"$HOME\" \(GitSync.shellQuote(localHome)))",
+            ],
+            timeoutSeconds: 10
+        )
+
+        // Sync unique repo directories + transcripts.
+        var syncedDirs = Set<String>()
+        for pane in discovered {
+            let syncDir = anchors[pane.blockId]?.repoRoot ?? pane.cwd
+            if !syncedDirs.contains(syncDir) {
+                emit("Sync files", "Syncing \(URL(fileURLWithPath: syncDir).lastPathComponent) (excluding .env & gitignored)…")
+                try await gitSync.syncDirectoryOutbound(
+                    localDir: syncDir,
+                    sshHost: config.sshHost,
+                    extraExcludes: config.extraRsyncExcludes
+                )
+                syncedDirs.insert(syncDir)
+            }
+            if let transcript = pane.transcriptPath, FileManager.default.fileExists(atPath: transcript) {
+                emit("Sync session", "Uploading \(pane.agent.displayName) transcript…")
+                try await gitSync.syncFileOutbound(localFile: transcript, sshHost: config.sshHost)
+            }
+        }
+
+        // Launch resumed agent(s) inside remote Rex server on boxd-rex.
+        let remoteRex = rex.forHost(config.rexHostLabel)
+        var handedOff: [HandedOffSession] = []
+
+        for pane in discovered {
+            let folderName = URL(fileURLWithPath: pane.cwd).lastPathComponent
+            let remoteLabel = "corona-\(folderName)"
+            emit("Resume cloud", "Starting \(pane.agent.displayName) in Rex on \(config.vmName)…")
+
+            let created = try await remoteRex.createSession(label: remoteLabel, cwd: pane.cwd)
+            let cmd = pane.agent.resumeCommand(sessionId: pane.agentSessionId)
+            let remoteBlockId = try await remoteRex.runInSession(
+                sessionId: created.sessionId,
+                cwd: pane.cwd,
+                label: pane.agent.displayName,
+                command: cmd
+            )
+
+            // If the agent was mid-turn when the lid closed, nudge it to keep going once the TUI settles.
+            if pane.isMidTurn && !config.continuationPrompt.isEmpty {
+                try? await Task.sleep(for: .milliseconds(900))
+                try? await remoteRex.sendText(
+                    sessionId: created.sessionId,
+                    blockId: remoteBlockId,
+                    text: config.continuationPrompt,
+                    submit: true
+                )
+            }
+
+            let meta = anchors[pane.blockId]
+            handedOff.append(HandedOffSession(
+                agent: pane.agent,
+                localSessionId: pane.sessionId,
+                localBlockId: pane.blockId,
+                remoteSessionId: created.sessionId,
+                remoteBlockId: remoteBlockId,
+                cwd: pane.cwd,
+                repoRoot: meta?.repoRoot,
+                gitAnchor: meta?.anchor,
+                agentSessionId: pane.agentSessionId,
+                transcriptPath: pane.transcriptPath,
+                wasMidTurn: pane.isMidTurn
+            ))
+        }
+
+        let state = HandoffState(
+            active: true,
+            vmName: config.vmName,
+            rexHostLabel: config.rexHostLabel,
+            sshHost: config.sshHost,
+            sessions: handedOff
+        )
+        try state.save(to: stateURL)
+
+        emit("Done", "Handed off \(handedOff.count) session(s) to \(config.vmName). Safe to sleep.")
+        return HandOverResult(
+            dryRun: false,
+            elapsedSeconds: Date().timeIntervalSince(started),
+            handedOffSessions: handedOff,
+            skippedReason: nil
+        )
+    }
+
+    /// Pulls work & updated transcripts back from `boxd-rex`, resumes locally in Rex,
+    /// and hibernates (or pauses) the VM to stop billing.
+    public func pullBack(
+        dryRun: Bool = false,
+        keepAwake: Bool = false,
+        noApply: Bool = false,
+        onProgress: (@Sendable (HandoffProgress) -> Void)? = nil
+    ) async throws -> PullBackResult {
+        let started = Date()
+        func emit(_ step: String, _ detail: String) {
+            onProgress?(HandoffProgress(
+                elapsedSeconds: Date().timeIntervalSince(started),
+                step: step,
+                detail: detail
+            ))
+        }
+
+        guard let state = HandoffState.load(from: stateURL), state.active else {
+            return PullBackResult(
+                dryRun: dryRun,
+                elapsedSeconds: Date().timeIntervalSince(started),
+                outcomes: [],
+                vmFinalStatus: "no-active-handoff"
+            )
+        }
+
+        if dryRun {
+            return PullBackResult(
+                dryRun: true,
+                elapsedSeconds: Date().timeIntervalSince(started),
+                outcomes: state.sessions.map { ($0, .noRemoteChanges) },
+                vmFinalStatus: "dry-run"
+            )
+        }
+
+        emit("Reconnect", "Checking \(state.vmName) connectivity…")
+        _ = try await boxd.ensureRunning(state.vmName)
+        try await boxd.waitForSSH(sshHost: state.sshHost, timeoutSeconds: 20)
+
+        let remoteRex = rex.forHost(state.rexHostLabel)
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyyMMdd-HHmmss"
+        let stamp = formatter.string(from: Date())
+
+        var outcomes: [(session: HandedOffSession, gitOutcome: PullBackGitOutcome)] = []
+
+        for session in state.sessions {
+            // 1. Gracefully stop remote agent so final transcript lines flush to disk.
+            emit("Stop remote", "Flushing \(session.agent.displayName) on \(state.vmName)…")
+            try? await remoteRex.sendKey(sessionId: session.remoteSessionId, blockId: session.remoteBlockId, key: "escape")
+            try? await Task.sleep(for: .milliseconds(350))
+            try? await remoteRex.sendKey(sessionId: session.remoteSessionId, blockId: session.remoteBlockId, key: "ctrl+c")
+            try? await Task.sleep(for: .milliseconds(250))
+            try? await remoteRex.sendKey(sessionId: session.remoteSessionId, blockId: session.remoteBlockId, key: "ctrl+d")
+            try? await Task.sleep(for: .milliseconds(400))
+
+            // 2. Pull code changes safely onto their own git branch.
+            var gitOutcome: PullBackGitOutcome = .noRemoteChanges
+            if let repoRoot = session.repoRoot, let anchor = session.gitAnchor {
+                emit("Sync files", "Capturing cloud edits from \(URL(fileURLWithPath: repoRoot).lastPathComponent)…")
+                if let remoteBranch = try await gitSync.commitRemoteChanges(
+                    sshHost: state.sshHost,
+                    repoRoot: repoRoot,
+                    anchor: anchor,
+                    branchSuffix: stamp
+                ) {
+                    gitOutcome = try await gitSync.pullRemoteBranch(
+                        sshHost: state.sshHost,
+                        repoRoot: repoRoot,
+                        remoteBranch: remoteBranch,
+                        anchor: anchor,
+                        autoApplyWhenClean: !noApply && config.autoApplyWhenClean
+                    )
+                }
+            } else {
+                gitOutcome = .nonGitSynced
+            }
+
+            // 3. Pull updated transcript back.
+            if let transcript = session.transcriptPath {
+                emit("Sync session", "Downloading updated \(session.agent.displayName) transcript…")
+                try? await gitSync.syncFileInbound(remoteFile: transcript, sshHost: state.sshHost)
+            }
+
+            // 4. Resume locally in the original Rex pane (or a fresh tab if the old pane closed).
+            emit("Resume local", "Resuming \(session.agent.displayName) in local Rex…")
+            let resumeCmd = session.agent.resumeCommand(sessionId: session.agentSessionId)
+            let cmdLine = resumeCmd.map(GitSync.shellQuote).joined(separator: " ")
+            let sentToOriginal = (try? await rex.sendText(
+                sessionId: session.localSessionId,
+                blockId: session.localBlockId,
+                text: cmdLine,
+                submit: true
+            )) != nil
+
+            if !sentToOriginal {
+                _ = try? await rex.runInSession(
+                    sessionId: session.localSessionId,
+                    cwd: session.cwd,
+                    label: session.agent.displayName,
+                    command: resumeCmd
+                )
+            }
+
+            // 5. Clean up temporary remote Rex session.
+            try? await remoteRex.killSession(session.remoteSessionId)
+            outcomes.append((session, gitOutcome))
+        }
+
+        HandoffState.clear(at: stateURL)
+
+        var vmFinalStatus = "running"
+        if !keepAwake {
+            emit("Sleep VM", "Putting \(state.vmName) into \(config.sleepMode.rawValue)…")
+            let sleepResp = try await boxd.sleep(state.vmName, mode: config.sleepMode)
+            vmFinalStatus = sleepResp.status
+        }
+
+        emit("Done", "Back on this Mac. \(state.vmName) is \(vmFinalStatus).")
+        return PullBackResult(
+            dryRun: false,
+            elapsedSeconds: Date().timeIntervalSince(started),
+            outcomes: outcomes,
+            vmFinalStatus: vmFinalStatus
+        )
+    }
+}

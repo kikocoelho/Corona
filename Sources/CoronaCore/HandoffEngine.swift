@@ -236,7 +236,7 @@ public struct HandoffEngine: Sendable {
                 dryRun: dryRun,
                 elapsedSeconds: Date().timeIntervalSince(started),
                 handedOffSessions: [],
-                skippedReason: "No active Claude/Codex/Gemini/OpenCode panes found in local Rex."
+                skippedReason: "No active Antigravity/Claude/Codex/Gemini/OpenCode panes found in local Rex."
             )
         }
 
@@ -311,11 +311,12 @@ public struct HandoffEngine: Sendable {
             timeoutSeconds: 10
         )
 
-        // Sync unique repo directories + transcripts.
+        // Sync unique project directories (never rsync ~ or /) + agent transcripts/conversations.
         var syncedDirs = Set<String>()
         for pane in discovered {
             let syncDir = anchors[pane.blockId]?.repoRoot ?? pane.cwd
-            if !syncedDirs.contains(syncDir) {
+            let isSafeProjectDir = Self.isSafeWorkspaceToSync(path: syncDir, homePath: localHome)
+            if isSafeProjectDir && !syncedDirs.contains(syncDir) {
                 emit("Sync files", "Syncing \(URL(fileURLWithPath: syncDir).lastPathComponent) (excluding .env & gitignored)…")
                 try await gitSync.syncDirectoryOutbound(
                     localDir: syncDir,
@@ -323,10 +324,32 @@ public struct HandoffEngine: Sendable {
                     extraExcludes: config.extraRsyncExcludes
                 )
                 syncedDirs.insert(syncDir)
+            } else if !isSafeProjectDir {
+                emit("Sync files", "Skipping workspace rsync for \(syncDir) (home/root guard) — syncing conversation only")
             }
+
             if let transcript = pane.transcriptPath, FileManager.default.fileExists(atPath: transcript) {
                 emit("Sync session", "Uploading \(pane.agent.displayName) transcript…")
                 try await gitSync.syncFileOutbound(localFile: transcript, sshHost: config.sshHost)
+                if pane.agent == .agy {
+                    // Also sync SQLite WAL/SHM sidecars and brain artifacts dir if present.
+                    for suffix in ["-wal", "-shm"] {
+                        let sidecar = transcript + suffix
+                        if FileManager.default.fileExists(atPath: sidecar) {
+                            try? await gitSync.syncFileOutbound(localFile: sidecar, sshHost: config.sshHost)
+                        }
+                    }
+                    if let sid = pane.agentSessionId {
+                        let brainDir = "\(localHome)/.gemini/antigravity-cli/brain/\(sid)"
+                        if FileManager.default.fileExists(atPath: brainDir) {
+                            try? await gitSync.syncDirectoryOutbound(
+                                localDir: brainDir,
+                                sshHost: config.sshHost,
+                                extraExcludes: []
+                            )
+                        }
+                    }
+                }
             }
         }
 
@@ -475,6 +498,21 @@ public struct HandoffEngine: Sendable {
             if let transcript = session.transcriptPath {
                 emit("Sync session", "Downloading updated \(session.agent.displayName) transcript…")
                 try? await gitSync.syncFileInbound(remoteFile: transcript, sshHost: state.sshHost)
+                if session.agent == .agy {
+                    for suffix in ["-wal", "-shm"] {
+                        try? await gitSync.syncFileInbound(remoteFile: transcript + suffix, sshHost: state.sshHost)
+                    }
+                    if let sid = session.agentSessionId {
+                        let localHome = FileManager.default.homeDirectoryForCurrentUser.path
+                        let brainDir = "\(localHome)/.gemini/antigravity-cli/brain/\(sid)"
+                        let dst = brainDir.hasSuffix("/") ? brainDir : brainDir + "/"
+                        _ = try? await runner.run(
+                            "rsync",
+                            arguments: ["-az", "\(state.sshHost):\(dst)", dst],
+                            timeoutSeconds: 30
+                        )
+                    }
+                }
             }
 
             // 4. Resume locally in the original Rex pane (or a fresh tab if the old pane closed).
@@ -518,5 +556,13 @@ public struct HandoffEngine: Sendable {
             outcomes: outcomes,
             vmFinalStatus: vmFinalStatus
         )
+    }
+
+    /// Prevents accidentally running `rsync --delete` against `/` or the entire home directory `~`.
+    public static func isSafeWorkspaceToSync(path: String, homePath: String) -> Bool {
+        let normPath = URL(fileURLWithPath: path).standardizedFileURL.path
+        let normHome = URL(fileURLWithPath: homePath).standardizedFileURL.path
+        let blocked = Set(["/", "/Users", "/home", "/tmp", "/var", normHome])
+        return !blocked.contains(normPath)
     }
 }

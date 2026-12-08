@@ -1,24 +1,35 @@
 import Foundation
 
 public enum AgentKind: String, Codable, Sendable, Equatable {
+    case agy
     case claude
     case codex
     case gemini
     case opencode
     case pi
+    case copilot
+    case crush
 
     public var displayName: String {
         switch self {
+        case .agy: return "Antigravity CLI"
         case .claude: return "Claude Code"
         case .codex: return "Codex"
         case .gemini: return "Gemini CLI"
         case .opencode: return "OpenCode"
         case .pi: return "Pi"
+        case .copilot: return "Copilot CLI"
+        case .crush: return "Crush"
         }
     }
 
     public func resumeCommand(sessionId: String?, extraFlags: [String] = []) -> [String] {
         switch self {
+        case .agy:
+            if let id = sessionId, !id.isEmpty {
+                return ["agy", "--resume", id] + extraFlags
+            }
+            return ["agy", "--continue"] + extraFlags
         case .claude:
             if let id = sessionId, !id.isEmpty {
                 return ["claude", "--resume", id] + extraFlags
@@ -44,6 +55,16 @@ public enum AgentKind: String, Codable, Sendable, Equatable {
                 return ["pi", "--session", id] + extraFlags
             }
             return ["pi"] + extraFlags
+        case .copilot:
+            if let id = sessionId, !id.isEmpty {
+                return ["copilot", "--resume", id] + extraFlags
+            }
+            return ["copilot"] + extraFlags
+        case .crush:
+            if let id = sessionId, !id.isEmpty {
+                return ["crush", "--session", id] + extraFlags
+            }
+            return ["crush"] + extraFlags
         }
     }
 }

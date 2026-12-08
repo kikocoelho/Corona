@@ -244,6 +244,9 @@ public struct RexClient: Sendable {
         ].compactMap { $0?.lowercased() }
 
         for text in candidates {
+            if text == "agy" || text.hasSuffix("/agy") || text.contains("antigravity") {
+                return .agy
+            }
             if text == "claude" || text.hasSuffix("/claude") || text.contains("claude-code") {
                 return .claude
             }
@@ -258,6 +261,12 @@ public struct RexClient: Sendable {
             }
             if text == "pi" || text.hasSuffix("/pi") {
                 return .pi
+            }
+            if text == "copilot" || text.hasSuffix("/copilot") {
+                return .copilot
+            }
+            if text == "crush" || text.hasSuffix("/crush") {
+                return .crush
             }
         }
         return nil
@@ -285,20 +294,30 @@ public struct RexClient: Sendable {
         return markers.contains { tail.localizedCaseInsensitiveContains($0) }
     }
 
-    /// Resolves the most likely active session UUID + transcript file for Claude Code or Codex.
+    /// Resolves the most likely active session UUID + transcript file for Claude Code, Codex, or Antigravity CLI.
     public func resolveTranscript(agent: AgentKind, cwd: String, pid: Int?) async -> (sessionId: String?, path: String?) {
         let home = FileManager.default.homeDirectoryForCurrentUser.path
 
-        // First try lsof on the exact PID for an open .jsonl transcript.
+        // First try lsof on the exact PID for an open transcript/conversation DB.
         if let pid,
            let lsof = try? await runner.run("lsof", arguments: ["-Fn", "-p", String(pid)], timeoutSeconds: 4),
            lsof.succeeded
         {
-            for line in lsof.stdout.split(separator: "\n") where line.hasPrefix("n") && line.hasSuffix(".jsonl") {
+            for line in lsof.stdout.split(separator: "\n") where line.hasPrefix("n") {
                 let path = String(line.dropFirst())
-                if path.contains("/.claude/projects/") || path.contains("/.codex/sessions/") {
+                if path.hasSuffix(".jsonl"),
+                   path.contains("/.claude/projects/") || path.contains("/.codex/sessions/")
+                {
                     let id = URL(fileURLWithPath: path).deletingPathExtension().lastPathComponent
                     return (id, path)
+                }
+                if agent == .agy,
+                   path.contains("/.gemini/antigravity-cli/conversations/"),
+                   path.hasSuffix(".db") || path.hasSuffix(".db-wal")
+                {
+                    let basePath = path.hasSuffix(".db-wal") ? String(path.dropLast(4)) : path
+                    let id = URL(fileURLWithPath: basePath).deletingPathExtension().lastPathComponent
+                    return (id, basePath)
                 }
             }
         }
@@ -307,7 +326,7 @@ public struct RexClient: Sendable {
         if agent == .claude {
             let encoded = Self.claudeEncodedProjectDir(for: cwd)
             let dir = "\(home)/.claude/projects/\(encoded)"
-            if let newest = Self.newestJSONL(in: dir) {
+            if let newest = Self.newestFile(in: dir, withExtension: "jsonl") {
                 let id = URL(fileURLWithPath: newest).deletingPathExtension().lastPathComponent
                 return (id, newest)
             }
@@ -316,7 +335,7 @@ public struct RexClient: Sendable {
         // Fallback for Codex: newest .jsonl under ~/.codex/sessions/
         if agent == .codex {
             let dir = "\(home)/.codex/sessions"
-            if let newest = Self.newestJSONL(in: dir, recursive: true) {
+            if let newest = Self.newestFile(in: dir, withExtension: "jsonl", recursive: true) {
                 let id = URL(fileURLWithPath: newest).deletingPathExtension().lastPathComponent
                 return (id, newest)
             }
@@ -325,7 +344,7 @@ public struct RexClient: Sendable {
         return (nil, nil)
     }
 
-    private static func newestJSONL(in directory: String, recursive: Bool = false) -> String? {
+    private static func newestFile(in directory: String, withExtension ext: String, recursive: Bool = false) -> String? {
         let fm = FileManager.default
         let url = URL(fileURLWithPath: directory)
         guard fm.fileExists(atPath: directory) else { return nil }
@@ -338,7 +357,7 @@ public struct RexClient: Sendable {
                 at: url,
                 includingPropertiesForKeys: [.contentModificationDateKey, .isRegularFileKey]
             ) else { return nil }
-            for case let fileURL as URL in enumerator where fileURL.pathExtension == "jsonl" {
+            for case let fileURL as URL in enumerator where fileURL.pathExtension == ext {
                 let vals = try? fileURL.resourceValues(forKeys: [.contentModificationDateKey])
                 let mtime = vals?.contentModificationDate ?? .distantPast
                 if mtime > bestDate {
@@ -351,7 +370,7 @@ public struct RexClient: Sendable {
                 at: url,
                 includingPropertiesForKeys: [.contentModificationDateKey]
             ) else { return nil }
-            for fileURL in items where fileURL.pathExtension == "jsonl" {
+            for fileURL in items where fileURL.pathExtension == ext {
                 let vals = try? fileURL.resourceValues(forKeys: [.contentModificationDateKey])
                 let mtime = vals?.contentModificationDate ?? .distantPast
                 if mtime > bestDate {

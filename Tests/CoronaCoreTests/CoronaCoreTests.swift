@@ -53,8 +53,14 @@ struct CoronaCoreTests {
         )
     }
 
-    @Test("Rex agent detector identifies Claude, Codex, Gemini, and ignores plain shells")
+    @Test("Rex agent detector identifies Antigravity CLI, Claude, Codex, Gemini, and ignores plain shells")
     func detectAgentFromProcess() {
+        let agyProc = RexProcessInfo(
+            foreground: .init(pid: 100, name: "agy", path: "/Users/kikocoelho/.local/bin/agy", invokedPath: "/Users/kikocoelho/.local/bin/agy", argv0: "agy", cwd: "/Users/kikocoelho"),
+            child: nil, ancestors: nil, home: "/Users/kikocoelho"
+        )
+        #expect(RexClient.detectAgent(from: agyProc) == .agy)
+
         let claudeProc = RexProcessInfo(
             foreground: .init(pid: 101, name: "claude", path: "/opt/homebrew/bin/claude", invokedPath: nil, argv0: "claude", cwd: "/tmp"),
             child: nil, ancestors: nil, home: "/Users/test"
@@ -72,6 +78,14 @@ struct CoronaCoreTests {
             child: nil, ancestors: nil, home: "/Users/test"
         )
         #expect(RexClient.detectAgent(from: zshProc) == nil)
+    }
+
+    @Test("Workspace rsync guard refuses home and root directories")
+    func workspaceSyncGuard() {
+        #expect(HandoffEngine.isSafeWorkspaceToSync(path: "/Users/kikocoelho", homePath: "/Users/kikocoelho") == false)
+        #expect(HandoffEngine.isSafeWorkspaceToSync(path: "/Users/kikocoelho/", homePath: "/Users/kikocoelho") == false)
+        #expect(HandoffEngine.isSafeWorkspaceToSync(path: "/", homePath: "/Users/kikocoelho") == false)
+        #expect(HandoffEngine.isSafeWorkspaceToSync(path: "/Users/kikocoelho/conductor/repos/Corona", homePath: "/Users/kikocoelho") == true)
     }
 
     @Test("Mid-turn heuristic catches active Claude/Codex indicators")
@@ -143,6 +157,8 @@ struct CoronaCoreTests {
 
     @Test("Resume command generation matches Rex/agent CLI flags")
     func resumeCommands() {
+        #expect(AgentKind.agy.resumeCommand(sessionId: "conv-1") == ["agy", "--resume", "conv-1"])
+        #expect(AgentKind.agy.resumeCommand(sessionId: nil) == ["agy", "--continue"])
         #expect(AgentKind.claude.resumeCommand(sessionId: "abc") == ["claude", "--resume", "abc"])
         #expect(AgentKind.claude.resumeCommand(sessionId: nil) == ["claude", "--continue"])
         #expect(AgentKind.codex.resumeCommand(sessionId: "xyz") == ["codex", "resume", "xyz"])

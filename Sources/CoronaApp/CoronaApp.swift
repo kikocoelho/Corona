@@ -160,7 +160,7 @@ struct CoronaPopoverView: View {
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.secondary)
                 if controller.localAgents.isEmpty {
-                    Text("No active Claude, Codex, or Gemini panes in Rex.")
+                    Text("No active Antigravity, Claude, Codex, or Gemini panes in Rex.")
                         .font(.caption)
                         .foregroundStyle(.tertiary)
                 } else {

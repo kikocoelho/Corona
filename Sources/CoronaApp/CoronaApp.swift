@@ -117,13 +117,22 @@ struct CoronaPopoverView: View {
 
                 Divider().opacity(0.45)
 
-                HStack(spacing: 6) {
+                HStack(alignment: .center, spacing: 8) {
                     Image(systemName: "cloud")
-                        .font(.system(size: 11.5))
+                        .font(.system(size: 12))
                         .foregroundStyle(.secondary)
-                    Text(controller.config.vmName)
-                        .font(.system(size: 12, weight: .medium))
-                    Spacer()
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(controller.config.vmName)
+                            .font(.system(size: 12, weight: .medium))
+                            .lineLimit(1)
+                        if !controller.vmSize.isEmpty {
+                            Text(controller.vmSize)
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(.tertiary)
+                                .lineLimit(1)
+                        }
+                    }
+                    Spacer(minLength: 8)
                     HStack(spacing: 5) {
                         Circle()
                             .fill(vmStatusColor)
@@ -131,11 +140,8 @@ struct CoronaPopoverView: View {
                         Text(controller.vmStatus)
                             .font(.system(size: 11.5, weight: .medium, design: .monospaced))
                             .foregroundStyle(controller.vmStatus == "running" ? .primary : .secondary)
-                    }
-                    if !controller.vmSize.isEmpty {
-                        Text("· \(controller.vmSize)")
-                            .font(.system(size: 10.5))
-                            .foregroundStyle(.tertiary)
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
                     }
                 }
             }
@@ -214,6 +220,17 @@ struct CoronaPopoverView: View {
                     title: "Auto hand-off on lid close",
                     subtitle: "Triggers below \(Int(controller.config.closeAngleThreshold))° when undocked",
                     isOn: $controller.autoHandoffEnabled
+                )
+
+                Divider().opacity(0.45)
+
+                SettingToggleRow(
+                    title: "Only busy agents on lid close",
+                    subtitle: "Skip idle prompts so VM stays asleep",
+                    isOn: Binding(
+                        get: { controller.onlyHandOffBusyAgents },
+                        set: { controller.setOnlyHandOffBusyAgents($0) }
+                    )
                 )
 
                 Divider().opacity(0.45)

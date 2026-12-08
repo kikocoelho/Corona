@@ -206,11 +206,29 @@ public struct HandoffEngine: Sendable {
         return checks
     }
 
+    /// Filters discovered panes by optional session label/ID and busy-only preference.
+    public static func filterDiscoveries(
+        _ panes: [DiscoveredAgentPane],
+        sessionFilter: String? = nil,
+        onlyBusy: Bool = false
+    ) -> [DiscoveredAgentPane] {
+        var result = panes
+        if let filter = sessionFilter, !filter.isEmpty {
+            result = result.filter { $0.sessionId == filter || $0.sessionLabel == filter }
+        }
+        if onlyBusy {
+            result = result.filter { $0.isMidTurn }
+        }
+        return result
+    }
+
     /// Hands off active AI coding agent panes in local Rex to `boxd-rex`.
     /// Pass `sessionFilter` (session ID or label) to target a single Rex session.
+    /// Pass `onlyBusy: true` (used on automatic lid-close when configured) to skip idle prompts.
     public func handOver(
         dryRun: Bool = false,
         sessionFilter: String? = nil,
+        onlyBusy: Bool = false,
         onProgress: (@Sendable (HandoffProgress) -> Void)? = nil
     ) async throws -> HandOverResult {
         let started = Date()
@@ -233,19 +251,22 @@ public struct HandoffEngine: Sendable {
 
         emit("Discover", "Scanning local Rex panes for active agents…")
         let allDiscovered = try await rex.discoverActiveAgents()
-        let discovered: [DiscoveredAgentPane]
-        if let filter = sessionFilter, !filter.isEmpty {
-            discovered = allDiscovered.filter { $0.sessionId == filter || $0.sessionLabel == filter }
-        } else {
-            discovered = allDiscovered
-        }
+        let sessionMatched = Self.filterDiscoveries(allDiscovered, sessionFilter: sessionFilter, onlyBusy: false)
+        let discovered = Self.filterDiscoveries(sessionMatched, sessionFilter: nil, onlyBusy: onlyBusy)
         guard !discovered.isEmpty else {
+            let reason: String
+            if onlyBusy && !sessionMatched.isEmpty {
+                reason = "All \(sessionMatched.count) local Rex agent(s) are idle — skipping wake."
+            } else if let filter = sessionFilter {
+                reason = "No active agent panes found in Rex session '\(filter)'."
+            } else {
+                reason = "No active Antigravity/Claude/Codex/Gemini/OpenCode panes found in local Rex."
+            }
             return HandOverResult(
                 dryRun: dryRun,
                 elapsedSeconds: Date().timeIntervalSince(started),
                 handedOffSessions: [],
-                skippedReason: sessionFilter.map { "No active agent panes found in Rex session '\($0)'." }
-                    ?? "No active Antigravity/Claude/Codex/Gemini/OpenCode panes found in local Rex."
+                skippedReason: reason
             )
         }
 

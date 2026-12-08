@@ -164,4 +164,28 @@ struct CoronaCoreTests {
         #expect(AgentKind.codex.resumeCommand(sessionId: "xyz") == ["codex", "resume", "xyz"])
         #expect(AgentKind.gemini.resumeCommand(sessionId: "g1") == ["gemini", "--resume", "g1"])
     }
+
+    @Test("Busy-only filter skips idle panes while preserving busy panes")
+    func busyOnlyFiltering() {
+        let idle = DiscoveredAgentPane(
+            agent: .agy, sessionId: "s1", sessionLabel: "sunlit-valley",
+            blockId: "b1", pid: 1, cwd: "/Users/test", agentSessionId: nil, transcriptPath: nil, isMidTurn: false
+        )
+        let busy = DiscoveredAgentPane(
+            agent: .claude, sessionId: "s2", sessionLabel: "feature",
+            blockId: "b2", pid: 2, cwd: "/Users/test/app", agentSessionId: "u1", transcriptPath: nil, isMidTurn: true
+        )
+        #expect(HandoffEngine.filterDiscoveries([idle, busy], onlyBusy: false).count == 2)
+        let filtered = HandoffEngine.filterDiscoveries([idle, busy], onlyBusy: true)
+        #expect(filtered.count == 1)
+        #expect(filtered.first?.blockId == "b2")
+    }
+
+    @Test("Config decodes legacy JSON missing onlyHandOffBusyAgents with safe default")
+    func legacyConfigDecoding() throws {
+        let json = #"{"vmName":"boxd-rex","rexHostLabel":"boxd-rex","sshHost":"boxd-rex.nyc.boxd"}"#
+        let cfg = try JSONDecoder().decode(CoronaConfig.self, from: Data(json.utf8))
+        #expect(cfg.vmName == "boxd-rex")
+        #expect(cfg.onlyHandOffBusyAgents == true)
+    }
 }

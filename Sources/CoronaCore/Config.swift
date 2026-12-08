@@ -28,6 +28,8 @@ public struct CoronaConfig: Codable, Sendable, Equatable {
     public var sleepMode: CloudSleepMode
     /// Skip automatic lid-close handoff when an external display is connected (docked clamshell mode).
     public var ignoreWithExternalDisplay: Bool
+    /// When true, automatic lid-close handoff only wakes the cloud VM if an agent is actively busy/mid-turn.
+    public var onlyHandOffBusyAgents: Bool
     /// Automatically fast-forward / apply cloud branch when local repo was untouched while away.
     public var autoApplyWhenClean: Bool
     /// Prompt injected when resuming an agent that appeared mid-turn at handoff.
@@ -53,11 +55,66 @@ public struct CoronaConfig: Codable, Sendable, Equatable {
             debounceMs: 300,
             sleepMode: .hibernate,
             ignoreWithExternalDisplay: true,
+            onlyHandOffBusyAgents: true,
             autoApplyWhenClean: true,
             continuationPrompt: "Continue where we left off — my MacBook lid closed and handed this session over to boxd-rex.",
             extraRsyncExcludes: ["node_modules", ".next", "target", ".build", ".venv", "__pycache__"],
             maxSleepHoldSeconds: 25.0
         )
+    }
+
+    public init(
+        vmName: String,
+        rexHostLabel: String,
+        sshHost: String,
+        rexBinaryPath: String,
+        boxdBinaryPath: String,
+        closeAngleThreshold: Double,
+        openAngleThreshold: Double,
+        debounceMs: Int,
+        sleepMode: CloudSleepMode,
+        ignoreWithExternalDisplay: Bool,
+        onlyHandOffBusyAgents: Bool = true,
+        autoApplyWhenClean: Bool,
+        continuationPrompt: String,
+        extraRsyncExcludes: [String],
+        maxSleepHoldSeconds: Double
+    ) {
+        self.vmName = vmName
+        self.rexHostLabel = rexHostLabel
+        self.sshHost = sshHost
+        self.rexBinaryPath = rexBinaryPath
+        self.boxdBinaryPath = boxdBinaryPath
+        self.closeAngleThreshold = closeAngleThreshold
+        self.openAngleThreshold = openAngleThreshold
+        self.debounceMs = debounceMs
+        self.sleepMode = sleepMode
+        self.ignoreWithExternalDisplay = ignoreWithExternalDisplay
+        self.onlyHandOffBusyAgents = onlyHandOffBusyAgents
+        self.autoApplyWhenClean = autoApplyWhenClean
+        self.continuationPrompt = continuationPrompt
+        self.extraRsyncExcludes = extraRsyncExcludes
+        self.maxSleepHoldSeconds = maxSleepHoldSeconds
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let d = CoronaConfig.default
+        self.vmName = try c.decodeIfPresent(String.self, forKey: .vmName) ?? d.vmName
+        self.rexHostLabel = try c.decodeIfPresent(String.self, forKey: .rexHostLabel) ?? d.rexHostLabel
+        self.sshHost = try c.decodeIfPresent(String.self, forKey: .sshHost) ?? d.sshHost
+        self.rexBinaryPath = try c.decodeIfPresent(String.self, forKey: .rexBinaryPath) ?? d.rexBinaryPath
+        self.boxdBinaryPath = try c.decodeIfPresent(String.self, forKey: .boxdBinaryPath) ?? d.boxdBinaryPath
+        self.closeAngleThreshold = try c.decodeIfPresent(Double.self, forKey: .closeAngleThreshold) ?? d.closeAngleThreshold
+        self.openAngleThreshold = try c.decodeIfPresent(Double.self, forKey: .openAngleThreshold) ?? d.openAngleThreshold
+        self.debounceMs = try c.decodeIfPresent(Int.self, forKey: .debounceMs) ?? d.debounceMs
+        self.sleepMode = try c.decodeIfPresent(CloudSleepMode.self, forKey: .sleepMode) ?? d.sleepMode
+        self.ignoreWithExternalDisplay = try c.decodeIfPresent(Bool.self, forKey: .ignoreWithExternalDisplay) ?? d.ignoreWithExternalDisplay
+        self.onlyHandOffBusyAgents = try c.decodeIfPresent(Bool.self, forKey: .onlyHandOffBusyAgents) ?? d.onlyHandOffBusyAgents
+        self.autoApplyWhenClean = try c.decodeIfPresent(Bool.self, forKey: .autoApplyWhenClean) ?? d.autoApplyWhenClean
+        self.continuationPrompt = try c.decodeIfPresent(String.self, forKey: .continuationPrompt) ?? d.continuationPrompt
+        self.extraRsyncExcludes = try c.decodeIfPresent([String].self, forKey: .extraRsyncExcludes) ?? d.extraRsyncExcludes
+        self.maxSleepHoldSeconds = try c.decodeIfPresent(Double.self, forKey: .maxSleepHoldSeconds) ?? d.maxSleepHoldSeconds
     }
 
     public static var configURL: URL {

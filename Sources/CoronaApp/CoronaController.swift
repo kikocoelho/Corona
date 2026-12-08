@@ -27,6 +27,7 @@ public final class CoronaController {
     public var sensorAvailable: Bool = false
     public var hasExternalDisplay: Bool = false
     public var autoHandoffEnabled: Bool = true
+    public var onlyHandOffBusyAgents: Bool = true
     public var launchAtLoginEnabled: Bool = false
     public var vmStatus: String = "checking…"
     public var vmSize: String = ""
@@ -58,8 +59,16 @@ public final class CoronaController {
         )
         NSApplication.shared.setActivationPolicy(.accessory)
         LaunchAtLogin.enableOnFirstInstallIfNeeded()
+        self.onlyHandOffBusyAgents = cfg.onlyHandOffBusyAgents
         self.launchAtLoginEnabled = LaunchAtLogin.isEnabled
         start()
+    }
+
+    public func setOnlyHandOffBusyAgents(_ enabled: Bool) {
+        onlyHandOffBusyAgents = enabled
+        config.onlyHandOffBusyAgents = enabled
+        try? config.save()
+        appendTimeline(step: "Config", detail: enabled ? "Auto hand-off restricted to busy agents" : "Auto hand-off includes idle agents")
     }
 
     public func setLaunchAtLogin(_ enabled: Bool) {
@@ -152,7 +161,7 @@ public final class CoronaController {
             break
         case .triggerHandOver:
             appendTimeline(step: "Lid closing", detail: String(format: "Angle %.0f° < %.0f° — starting handoff", angle, config.closeAngleThreshold))
-            Task { await self.performHandOver() }
+            Task { await self.performHandOver(automatic: true) }
         case .triggerPullBack:
             appendTimeline(step: "Lid opened", detail: String(format: "Angle %.0f° > %.0f° — bringing work back", angle, config.openAngleThreshold))
             Task { await self.performPullBack() }
@@ -174,7 +183,7 @@ public final class CoronaController {
         if config.ignoreWithExternalDisplay && DisplayDetector.hasExternalDisplay() { return }
 
         appendTimeline(step: "System sleep", detail: "macOS entering sleep — running handoff before sleep")
-        await performHandOver()
+        await performHandOver(automatic: true)
     }
 
     private func handleSystemDidWake() async {
@@ -204,7 +213,7 @@ public final class CoronaController {
         }
     }
 
-    public func performHandOver() async {
+    public func performHandOver(automatic: Bool = false) async {
         guard !isTransitioning else { return }
         isTransitioning = true
         lastError = nil
@@ -212,8 +221,9 @@ public final class CoronaController {
         defer { isTransitioning = false }
 
         let engine = HandoffEngine(config: config)
+        let onlyBusy = automatic && onlyHandOffBusyAgents
         do {
-            let result = try await engine.handOver(dryRun: false) { [weak self] progress in
+            let result = try await engine.handOver(dryRun: false, onlyBusy: onlyBusy) { [weak self] progress in
                 Task { @MainActor in
                     self?.appendTimeline(step: progress.step, detail: progress.detail)
                 }
@@ -270,6 +280,7 @@ public final class CoronaController {
     public func reloadConfig() {
         let cfg = CoronaConfig.load()
         config = cfg
+        onlyHandOffBusyAgents = cfg.onlyHandOffBusyAgents
         triggerMachine.closeThreshold = cfg.closeAngleThreshold
         triggerMachine.openThreshold = cfg.openAngleThreshold
         triggerMachine.debounceSeconds = Double(cfg.debounceMs) / 1000.0

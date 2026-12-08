@@ -11,6 +11,21 @@ public enum PullBackGitOutcome: Sendable, Equatable {
 public struct GitSync: Sendable {
     public let runner: any ProcessRunning
 
+    /// Shared SSH multiplexing options so repeated ssh / rsync / git-fetch calls reuse one
+    /// TCP+TLS+SSH connection (~50ms per op instead of ~2.5s per handshake).
+    public static let sshControlArgs: [String] = [
+        "-o", "BatchMode=yes",
+        "-o", "ConnectTimeout=5",
+        "-o", "StrictHostKeyChecking=accept-new",
+        "-o", "ControlMaster=auto",
+        "-o", "ControlPersist=120",
+        "-o", "ControlPath=/tmp/corona-ssh-%C",
+    ]
+
+    public static var sshCommandString: String {
+        (["ssh"] + sshControlArgs).joined(separator: " ")
+    }
+
     public init(runner: any ProcessRunning = SystemProcessRunner()) {
         self.runner = runner
     }
@@ -86,6 +101,7 @@ public struct GitSync: Sendable {
 
         var args: [String] = [
             "-az",
+            "-e", sshCommandString,
             "--delete",
             "--filter=:- .gitignore",
             "--exclude=.env",
@@ -107,7 +123,7 @@ public struct GitSync: Sendable {
     ) async throws {
         _ = try await runner.runChecked(
             "ssh",
-            arguments: [sshHost, "mkdir -p \(Self.shellQuote(localDir))"],
+            arguments: Self.sshControlArgs + [sshHost, "mkdir -p \(Self.shellQuote(localDir))"],
             timeoutSeconds: 15
         )
         let args = Self.buildOutboundRsyncArgs(
@@ -123,12 +139,12 @@ public struct GitSync: Sendable {
         let parent = URL(fileURLWithPath: localFile).deletingLastPathComponent().path
         _ = try await runner.runChecked(
             "ssh",
-            arguments: [sshHost, "mkdir -p \(Self.shellQuote(parent))"],
+            arguments: Self.sshControlArgs + [sshHost, "mkdir -p \(Self.shellQuote(parent))"],
             timeoutSeconds: 15
         )
         _ = try await runner.runChecked(
             "rsync",
-            arguments: ["-az", localFile, "\(sshHost):\(localFile)"],
+            arguments: ["-az", "-e", Self.sshCommandString, localFile, "\(sshHost):\(localFile)"],
             timeoutSeconds: 20
         )
     }
@@ -138,7 +154,7 @@ public struct GitSync: Sendable {
         try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
         _ = try await runner.runChecked(
             "rsync",
-            arguments: ["-az", "\(sshHost):\(remoteFile)", remoteFile],
+            arguments: ["-az", "-e", Self.sshCommandString, "\(sshHost):\(remoteFile)", remoteFile],
             timeoutSeconds: 20
         )
     }
@@ -176,7 +192,7 @@ public struct GitSync: Sendable {
         echo "CORONA_BRANCH:\(branchName)"
         """
 
-        let out = try await runner.runChecked("ssh", arguments: [sshHost, script], timeoutSeconds: 30)
+        let out = try await runner.runChecked("ssh", arguments: Self.sshControlArgs + [sshHost, script], timeoutSeconds: 30)
         if out.contains("CORONA_NO_CHANGES") {
             return nil
         }
@@ -197,6 +213,7 @@ public struct GitSync: Sendable {
         _ = try await runner.runChecked(
             "git",
             arguments: ["-C", repoRoot, "fetch", remoteURL, "\(remoteBranch):refs/heads/\(remoteBranch)"],
+            environment: ["GIT_SSH_COMMAND": Self.sshCommandString],
             timeoutSeconds: 30
         )
 

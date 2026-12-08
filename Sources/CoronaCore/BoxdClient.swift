@@ -87,20 +87,15 @@ public struct BoxdClient: Sendable {
     }
 
     /// Polls SSH until `sshHost` answers a trivial command or `timeoutSeconds` elapses.
+    /// Opens the shared ControlMaster socket so all subsequent ssh/rsync/git calls are instant.
     public func waitForSSH(sshHost: String, timeoutSeconds: Double = 20.0) async throws {
         let deadline = Date().addingTimeInterval(timeoutSeconds)
         var lastError = ""
         while Date() < deadline {
             let result = try await runner.run(
                 "ssh",
-                arguments: [
-                    "-o", "BatchMode=yes",
-                    "-o", "ConnectTimeout=3",
-                    "-o", "StrictHostKeyChecking=accept-new",
-                    sshHost,
-                    "true",
-                ],
-                timeoutSeconds: 6
+                arguments: GitSync.sshControlArgs + [sshHost, "true"],
+                timeoutSeconds: 8
             )
             if result.succeeded {
                 return

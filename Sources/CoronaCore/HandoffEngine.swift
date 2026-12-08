@@ -206,9 +206,11 @@ public struct HandoffEngine: Sendable {
         return checks
     }
 
-    /// Hands off all active AI coding agent panes in local Rex to `boxd-rex`.
+    /// Hands off active AI coding agent panes in local Rex to `boxd-rex`.
+    /// Pass `sessionFilter` (session ID or label) to target a single Rex session.
     public func handOver(
         dryRun: Bool = false,
+        sessionFilter: String? = nil,
         onProgress: (@Sendable (HandoffProgress) -> Void)? = nil
     ) async throws -> HandOverResult {
         let started = Date()
@@ -230,13 +232,20 @@ public struct HandoffEngine: Sendable {
         }
 
         emit("Discover", "Scanning local Rex panes for active agents…")
-        let discovered = try await rex.discoverActiveAgents()
+        let allDiscovered = try await rex.discoverActiveAgents()
+        let discovered: [DiscoveredAgentPane]
+        if let filter = sessionFilter, !filter.isEmpty {
+            discovered = allDiscovered.filter { $0.sessionId == filter || $0.sessionLabel == filter }
+        } else {
+            discovered = allDiscovered
+        }
         guard !discovered.isEmpty else {
             return HandOverResult(
                 dryRun: dryRun,
                 elapsedSeconds: Date().timeIntervalSince(started),
                 handedOffSessions: [],
-                skippedReason: "No active Antigravity/Claude/Codex/Gemini/OpenCode panes found in local Rex."
+                skippedReason: sessionFilter.map { "No active agent panes found in Rex session '\($0)'." }
+                    ?? "No active Antigravity/Claude/Codex/Gemini/OpenCode panes found in local Rex."
             )
         }
 
@@ -267,16 +276,60 @@ public struct HandoffEngine: Sendable {
             )
         }
 
-        // Start waking boxd-rex in parallel with pausing local agents & capturing git anchors!
-        emit("Wake VM", "Waking \(config.vmName) in parallel with local prep…")
-        async let wakeTask: Void = {
-            _ = try await self.boxd.ensureRunning(self.config.vmName)
-            try await self.boxd.waitForSSH(sshHost: self.config.sshHost, timeoutSeconds: 20)
-        }()
+        // Wake boxd-rex and verify SSH first so we can check which agent CLIs are installed remotely
+        // before interrupting any local agent pane.
+        emit("Wake VM", "Waking \(config.vmName)…")
+        _ = try await self.boxd.ensureRunning(self.config.vmName)
+        try await self.boxd.waitForSSH(sshHost: self.config.sshHost, timeoutSeconds: 20)
+        emit("Wake VM", "\(config.vmName) awake and answering SSH")
 
-        // Capture git anchors & pause local agents so transcripts flush cleanly to disk.
-        var anchors: [String: (repoRoot: String?, anchor: GitAnchor?)] = [:]
+        // Batch remote preflight in ONE multiplexed SSH call:
+        // 1) ensure /Users/<user> -> $HOME symlink exists
+        // 2) check which discovered agent binaries are installed on boxd-rex
+        let localHome = FileManager.default.homeDirectoryForCurrentUser.path
+        let parentDir = URL(fileURLWithPath: localHome).deletingLastPathComponent().path
+        let uniqueBins = Array(Set(discovered.map { $0.agent.rawValue })).sorted()
+        let binChecks = uniqueBins.map { bin in
+            "command -v \(GitSync.shellQuote(bin)) >/dev/null 2>&1 && echo BIN_OK:\(bin) || true"
+        }.joined(separator: "; ")
+
+        let preflightScript = """
+        test -e \(GitSync.shellQuote(localHome)) || (sudo mkdir -p \(GitSync.shellQuote(parentDir)) && sudo ln -sfn "$HOME" \(GitSync.shellQuote(localHome))) || true
+        \(binChecks)
+        """
+        let preflightRes = try? await runner.run(
+            "ssh",
+            arguments: GitSync.sshControlArgs + [config.sshHost, preflightScript],
+            timeoutSeconds: 12
+        )
+        var availableBins = Set<String>()
+        if let out = preflightRes?.stdout {
+            for line in out.split(separator: "\n") where line.hasPrefix("BIN_OK:") {
+                availableBins.insert(String(line.dropFirst("BIN_OK:".count)).trimmingCharacters(in: .whitespacesAndNewlines))
+            }
+        }
+
+        var eligible: [DiscoveredAgentPane] = []
         for pane in discovered {
+            if availableBins.contains(pane.agent.rawValue) {
+                eligible.append(pane)
+            } else {
+                emit("Skip", "\(pane.agent.displayName): '\(pane.agent.rawValue)' is not installed on \(config.vmName) — keeping local pane untouched")
+            }
+        }
+
+        guard !eligible.isEmpty else {
+            return HandOverResult(
+                dryRun: false,
+                elapsedSeconds: Date().timeIntervalSince(started),
+                handedOffSessions: [],
+                skippedReason: "None of the discovered local agents (\(uniqueBins.joined(separator: ", "))) are installed on \(config.vmName)."
+            )
+        }
+
+        // Capture git anchors & cleanly exit eligible local agents so transcripts flush to disk.
+        var anchors: [String: (repoRoot: String?, anchor: GitAnchor?)] = [:]
+        for pane in eligible {
             let repoRoot = await gitSync.findRepoRoot(cwd: pane.cwd)
             let anchor: GitAnchor?
             if let repoRoot {
@@ -291,30 +344,27 @@ public struct HandoffEngine: Sendable {
                 try? await rex.sendKey(sessionId: pane.sessionId, blockId: pane.blockId, key: "escape")
                 try? await Task.sleep(for: .milliseconds(350))
             }
-            try? await rex.sendKey(sessionId: pane.sessionId, blockId: pane.blockId, key: "ctrl+c")
-            try? await Task.sleep(for: .milliseconds(250))
-            try? await rex.sendKey(sessionId: pane.sessionId, blockId: pane.blockId, key: "ctrl+d")
+            if pane.agent == .claude {
+                try? await rex.sendText(sessionId: pane.sessionId, blockId: pane.blockId, text: "/exit", submit: true)
+                try? await Task.sleep(for: .milliseconds(350))
+            } else {
+                try? await rex.sendKey(sessionId: pane.sessionId, blockId: pane.blockId, key: "ctrl+c")
+                try? await Task.sleep(for: .milliseconds(200))
+                try? await rex.sendKey(sessionId: pane.sessionId, blockId: pane.blockId, key: "ctrl+c")
+                try? await Task.sleep(for: .milliseconds(200))
+                try? await rex.sendKey(sessionId: pane.sessionId, blockId: pane.blockId, key: "ctrl+d")
+            }
         }
-
-        try await wakeTask
-        emit("Wake VM", "\(config.vmName) awake and answering SSH")
-
-        // Ensure remote path-mirror symlink exists so Claude/Codex paths match verbatim.
-        let localHome = FileManager.default.homeDirectoryForCurrentUser.path
-        let parentDir = URL(fileURLWithPath: localHome).deletingLastPathComponent().path
-        _ = try? await runner.run(
-            "ssh",
-            arguments: [
-                config.sshHost,
-                "test -e \(GitSync.shellQuote(localHome)) || (sudo mkdir -p \(GitSync.shellQuote(parentDir)) && sudo ln -sfn \"$HOME\" \(GitSync.shellQuote(localHome)))",
-            ],
-            timeoutSeconds: 10
-        )
 
         // Sync unique project directories (never rsync ~ or /) + agent transcripts/conversations.
         var syncedDirs = Set<String>()
-        for pane in discovered {
+        var claudeTrustPaths = Set<String>()
+        for pane in eligible {
             let syncDir = anchors[pane.blockId]?.repoRoot ?? pane.cwd
+            if pane.agent == .claude {
+                claudeTrustPaths.insert(pane.cwd)
+                claudeTrustPaths.insert(syncDir)
+            }
             let isSafeProjectDir = Self.isSafeWorkspaceToSync(path: syncDir, homePath: localHome)
             if isSafeProjectDir && !syncedDirs.contains(syncDir) {
                 emit("Sync files", "Syncing \(URL(fileURLWithPath: syncDir).lastPathComponent) (excluding .env & gitignored)…")
@@ -353,11 +403,38 @@ public struct HandoffEngine: Sendable {
             }
         }
 
+        // Pre-trust synced project paths in remote ~/.claude.json so Claude Code never stalls
+        // on the interactive "Do you trust this folder?" dialog while the MacBook sleeps.
+        if !claudeTrustPaths.isEmpty {
+            let pathsJSON = (try? String(data: JSONEncoder().encode(Array(claudeTrustPaths)), encoding: .utf8)) ?? "[]"
+            let trustScript = """
+            python3 - <<'PY'
+            import json, os
+            cfg_path = os.path.expanduser("~/.claude.json")
+            data = {}
+            if os.path.exists(cfg_path):
+                try:
+                    with open(cfg_path) as f:
+                        data = json.load(f)
+                except Exception:
+                    data = {}
+            projects = data.setdefault("projects", {})
+            for p in \(pathsJSON):
+                for candidate in {p, os.path.realpath(p)}:
+                    entry = projects.setdefault(candidate, {})
+                    entry["hasTrustDialogAccepted"] = True
+            with open(cfg_path, "w") as f:
+                json.dump(data, f, indent=2)
+            PY
+            """
+            _ = try? await runner.run("ssh", arguments: GitSync.sshControlArgs + [config.sshHost, trustScript], timeoutSeconds: 10)
+        }
+
         // Launch resumed agent(s) inside remote Rex server on boxd-rex.
         let remoteRex = rex.forHost(config.rexHostLabel)
         var handedOff: [HandedOffSession] = []
 
-        for pane in discovered {
+        for pane in eligible {
             let folderName = URL(fileURLWithPath: pane.cwd).lastPathComponent
             let remoteLabel = "corona-\(folderName)"
             emit("Resume cloud", "Starting \(pane.agent.displayName) in Rex on \(config.vmName)…")
@@ -466,11 +543,15 @@ public struct HandoffEngine: Sendable {
             // 1. Gracefully stop remote agent so final transcript lines flush to disk.
             emit("Stop remote", "Flushing \(session.agent.displayName) on \(state.vmName)…")
             try? await remoteRex.sendKey(sessionId: session.remoteSessionId, blockId: session.remoteBlockId, key: "escape")
-            try? await Task.sleep(for: .milliseconds(350))
-            try? await remoteRex.sendKey(sessionId: session.remoteSessionId, blockId: session.remoteBlockId, key: "ctrl+c")
             try? await Task.sleep(for: .milliseconds(250))
-            try? await remoteRex.sendKey(sessionId: session.remoteSessionId, blockId: session.remoteBlockId, key: "ctrl+d")
-            try? await Task.sleep(for: .milliseconds(400))
+            if session.agent == .claude {
+                try? await remoteRex.sendText(sessionId: session.remoteSessionId, blockId: session.remoteBlockId, text: "/exit", submit: true)
+            } else {
+                try? await remoteRex.sendKey(sessionId: session.remoteSessionId, blockId: session.remoteBlockId, key: "ctrl+c")
+                try? await Task.sleep(for: .milliseconds(200))
+                try? await remoteRex.sendKey(sessionId: session.remoteSessionId, blockId: session.remoteBlockId, key: "ctrl+d")
+            }
+            try? await Task.sleep(for: .milliseconds(350))
 
             // 2. Pull code changes safely onto their own git branch.
             var gitOutcome: PullBackGitOutcome = .noRemoteChanges
@@ -508,7 +589,7 @@ public struct HandoffEngine: Sendable {
                         let dst = brainDir.hasSuffix("/") ? brainDir : brainDir + "/"
                         _ = try? await runner.run(
                             "rsync",
-                            arguments: ["-az", "\(state.sshHost):\(dst)", dst],
+                            arguments: ["-az", "-e", GitSync.sshCommandString, "\(state.sshHost):\(dst)", dst],
                             timeoutSeconds: 30
                         )
                     }

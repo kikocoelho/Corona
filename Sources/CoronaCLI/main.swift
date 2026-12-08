@@ -46,7 +46,7 @@ struct CoronaCLI {
         Usage:
           corona status [--json]            Show lid angle, boxd VM state, local Rex agents & handoff state
           corona doctor [--fix]             Verify lid sensor, Rex, Boxd, remote host & path symlink
-          corona up [--dry-run]             Hand off active local Rex agents to boxd-rex
+          corona up [--dry-run] [--session NAME]  Hand off active local Rex agents to boxd-rex
           corona down [options]             Pull work back to local Rex and hibernate boxd-rex
             --dry-run                       Preview without touching remote VM or git
             --keep-awake                    Don't hibernate/pause boxd-rex after pulling back
@@ -114,8 +114,12 @@ struct CoronaCLI {
 
     static func runUp(args: [String]) async throws {
         let dryRun = args.contains("--dry-run")
+        var sessionFilter: String?
+        if let idx = args.firstIndex(of: "--session"), idx + 1 < args.count {
+            sessionFilter = args[idx + 1]
+        }
         let engine = HandoffEngine(config: .load())
-        let result = try await engine.handOver(dryRun: dryRun) { progress in
+        let result = try await engine.handOver(dryRun: dryRun, sessionFilter: sessionFilter) { progress in
             print(String(format: "[%4.1fs] %-12s %@", progress.elapsedSeconds, (progress.step as NSString).utf8String!, progress.detail))
         }
 

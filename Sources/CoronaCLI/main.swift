@@ -3,7 +3,7 @@ import Foundation
 
 @main
 struct CoronaCLI {
-    static let version = "0.1.0"
+    static let version = "0.1.1"
 
     static func main() async {
         let args = Array(CommandLine.arguments.dropFirst())

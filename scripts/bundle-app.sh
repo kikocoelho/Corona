@@ -48,9 +48,9 @@ cat > "$CONTENTS/Info.plist" <<'PLIST'
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>0.1.0</string>
+    <string>0.1.1</string>
     <key>CFBundleVersion</key>
-    <string>1</string>
+    <string>2</string>
     <key>LSMinimumSystemVersion</key>
     <string>14.0</string>
     <key>LSUIElement</key>
@@ -58,10 +58,15 @@ cat > "$CONTENTS/Info.plist" <<'PLIST'
     <key>NSHighResolutionCapable</key>
     <true/>
 </dict>
+</plist>
 PLIST
+plutil -lint "$CONTENTS/Info.plist"
 
 # Ad-hoc sign so macOS Gatekeeper & HID/Power APIs run smoothly locally.
-codesign --force --deep --sign - "$APP" >/dev/null 2>&1 || true
+# The bundled CLI is nested code, so it is signed before the app that contains it.
+codesign --force --sign - "$MACOS/corona"
+codesign --force --sign - "$APP"
+codesign --verify --deep --strict "$APP"
 
 echo ""
 echo "Built:"

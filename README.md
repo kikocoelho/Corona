@@ -46,10 +46,10 @@ Open your lid again (`> 60°` / wake) and **Corona**:
 
 ```bash
 # 1. Build the CLI, menu-bar app, and drag-to-Applications .dmg installer
-./scripts/build-dmg.sh     # outputs dist/Corona-0.1.0-arm64.dmg
+./scripts/build-dmg.sh     # outputs dist/Corona-0.1.1-arm64.dmg
 
 # 2. Open the DMG, drag Corona.app to Applications, and run "Install CLI + Auto-Start.command"
-open dist/Corona-0.1.0-arm64.dmg
+open dist/Corona-0.1.1-arm64.dmg
 
 # 3. Verify your setup (--fix auto-registers the Rex host & /Users/<you> symlink on boxd-rex)
 corona doctor --fix

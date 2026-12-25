@@ -94,7 +94,44 @@ final class OnceFlag: @unchecked Sendable {
     }
 }
 
+/// Reads a child's output while it runs. A pipe holds only about 64 KB, so a child that
+/// prints more than that never exits unless someone is reading.
+final class PipeDrain: @unchecked Sendable {
+    let pipe = Pipe()
+    private let lock = NSLock()
+    private let reachedEOF = DispatchSemaphore(value: 0)
+    private var data = Data()
+
+    func start() {
+        pipe.fileHandleForReading.readabilityHandler = { [self] handle in
+            lock.lock()
+            let chunk = handle.availableData
+            data.append(chunk)
+            lock.unlock()
+            if chunk.isEmpty {
+                handle.readabilityHandler = nil
+                reachedEOF.signal()
+            }
+        }
+    }
+
+    /// Returns everything read by end-of-file or `deadline`, whichever comes first.
+    /// A background child can hold the pipe open long after the command itself exits.
+    func finish(by deadline: DispatchTime) -> String {
+        _ = reachedEOF.wait(timeout: deadline)
+        pipe.fileHandleForReading.readabilityHandler = nil
+        lock.lock()
+        defer { lock.unlock() }
+        return String(data: data, encoding: .utf8) ?? ""
+    }
+}
+
 public struct SystemProcessRunner: ProcessRunning {
+    /// How long a timed-out process gets to exit after SIGTERM before it is killed.
+    private static let killGraceSeconds = 2.0
+    /// How long to wait for the output pipes to close once the process has exited.
+    private static let drainGraceSeconds = 1.0
+
     public init() {}
 
     public func run(
@@ -147,10 +184,10 @@ public struct SystemProcessRunner: ProcessRunning {
                 process.currentDirectoryURL = URL(fileURLWithPath: cwd)
             }
 
-            let outPipe = Pipe()
-            let errPipe = Pipe()
-            process.standardOutput = outPipe
-            process.standardError = errPipe
+            let out = PipeDrain()
+            let err = PipeDrain()
+            process.standardOutput = out.pipe
+            process.standardError = err.pipe
 
             let once = OnceFlag()
 
@@ -160,6 +197,12 @@ public struct SystemProcessRunner: ProcessRunning {
                 guard once.tryClaim() else { return }
                 if process.isRunning {
                     process.terminate()
+                    // Some tools (including `rex`) can ignore SIGTERM, so don't leave them behind.
+                    DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + Self.killGraceSeconds) {
+                        if process.isRunning {
+                            kill(process.processIdentifier, SIGKILL)
+                        }
+                    }
                 }
                 let label = ([executable] + arguments).joined(separator: " ")
                 continuation.resume(throwing: ShellError.timedOut(command: label, timeoutSeconds: timeoutSeconds))
@@ -168,12 +211,11 @@ public struct SystemProcessRunner: ProcessRunning {
 
             process.terminationHandler = { proc in
                 timer.cancel()
-                let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
-                let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+                let deadline = DispatchTime.now() + Self.drainGraceSeconds
+                let outStr = out.finish(by: deadline)
+                let errStr = err.finish(by: deadline)
                 guard once.tryClaim() else { return }
 
-                let outStr = String(data: outData, encoding: .utf8) ?? ""
-                let errStr = String(data: errData, encoding: .utf8) ?? ""
                 continuation.resume(returning: CommandResult(
                     exitCode: proc.terminationStatus,
                     stdout: outStr,
@@ -183,6 +225,8 @@ public struct SystemProcessRunner: ProcessRunning {
 
             do {
                 try process.run()
+                out.start()
+                err.start()
             } catch {
                 timer.cancel()
                 guard once.tryClaim() else { return }

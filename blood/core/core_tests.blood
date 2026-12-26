@@ -1,0 +1,238 @@
+/// Unit tests for `corona.core` matching Swift's `CoronaCoreTests` plus Blood property tests.
+namespace corona.core
+
+test "Lid trigger state machine respects debounce, hysteresis, and external display guard" {
+    let machine = LidTriggerStateMachine {
+        close_threshold: 45.0,
+        open_threshold: 60.0,
+        debounce_seconds: 0.3,
+        ignore_with_external_display: true,
+    }
+    let t0: f64 = 1_700_000_000.0
+
+    // Open lid does nothing.
+    assert machine.update(112.0, t0, false, true) == .None
+
+    // Dropping below 45° starts debounce timer, does not fire immediately.
+    assert machine.update(40.0, t0 + 0.1, false, true) == .None
+
+    // Still within 300ms debounce window.
+    assert machine.update(35.0, t0 + 0.35, false, true) == .None
+
+    // Past 300ms below 45° -> fires handover once.
+    assert machine.update(30.0, t0 + 0.45, false, true) == .TriggerHandOver
+    assert machine.is_handed_off
+
+    // Stays handed off even while lid bounces between 0° and 59° (hysteresis).
+    assert machine.update(10.0, t0 + 1.0, false, true) == .None
+    assert machine.update(55.0, t0 + 2.0, false, true) == .None
+
+    // Opens past 60° -> fires pull-back.
+    assert machine.update(65.0, t0 + 3.0, false, true) == .TriggerPullBack
+    assert !machine.is_handed_off
+
+    // External display blocks automatic lid-close trigger.
+    assert machine.update(20.0, t0 + 4.0, true, true) == .None
+    assert machine.update(10.0, t0 + 5.0, true, true) == .None
+    assert !machine.is_handed_off
+}
+
+test "Lid trigger state machine never triggers handover with external display" (seed: u64, mut tape: std.Tape) {
+    let machine = LidTriggerStateMachine {
+        close_threshold: 45.0,
+        open_threshold: 60.0,
+        debounce_seconds: 0.3,
+        ignore_with_external_display: true,
+    }
+    let now: f64 = 1000.0
+    for _ in 0..16 {
+        let angle = tape.pick(140).to_f64()
+        let dt = tape.pick(1000).to_f64() / 1000.0
+        now += dt
+        let action = machine.update(angle, now, true, true)
+        assert action == .None
+        assert !machine.is_handed_off
+    }
+}
+
+test "Claude encoded project directory matches Claude Code convention" {
+    assert claude_encoded_project_dir("/Users/kikocoelho/conductor/repos/Corona")
+        == "-Users-kikocoelho-conductor-repos-Corona"
+    assert claude_encoded_project_dir("/Users/kikocoelho/my_app.v2/")
+        == "-Users-kikocoelho-my-app-v2"
+}
+
+test "Rex agent detector identifies Antigravity CLI, Claude, Codex, Gemini, and ignores plain shells" {
+    let agy_proc = RexProcessInfo {
+        foreground: .Some(RexProc {
+            pid: .Some(100),
+            name: .Some("agy"),
+            path: .Some("/Users/kikocoelho/.local/bin/agy"),
+            invoked_path: .Some("/Users/kikocoelho/.local/bin/agy"),
+            argv0: .Some("agy"),
+            cwd: .Some("/Users/kikocoelho"),
+        }),
+        home: .Some("/Users/kikocoelho"),
+    }
+    assert detect_agent(agy_proc) == .Some(.Agy)
+
+    let claude_proc = RexProcessInfo {
+        foreground: .Some(RexProc {
+            pid: .Some(101),
+            name: .Some("claude"),
+            path: .Some("/opt/homebrew/bin/claude"),
+            argv0: .Some("claude"),
+            cwd: .Some("/tmp"),
+        }),
+        home: .Some("/Users/test"),
+    }
+    assert detect_agent(claude_proc) == .Some(.Claude)
+
+    let codex_proc = RexProcessInfo {
+        foreground: .Some(RexProc {
+            pid: .Some(102),
+            name: .Some("codex"),
+            path: .Some("/usr/local/bin/codex"),
+            argv0: .Some("codex"),
+            cwd: .Some("/tmp"),
+        }),
+        home: .Some("/Users/test"),
+    }
+    assert detect_agent(codex_proc) == .Some(.Codex)
+
+    let zsh_proc = RexProcessInfo {
+        foreground: .Some(RexProc {
+            pid: .Some(103),
+            name: .Some("zsh"),
+            path: .Some("/bin/zsh"),
+            invoked_path: .Some("/bin/zsh"),
+            argv0: .Some("-zsh"),
+            cwd: .Some("/tmp"),
+        }),
+        home: .Some("/Users/test"),
+    }
+    assert detect_agent(zsh_proc) == .None
+}
+
+test "Workspace rsync guard refuses home and root directories" {
+    assert !is_safe_workspace_to_sync("/Users/kikocoelho", "/Users/kikocoelho")
+    assert !is_safe_workspace_to_sync("/Users/kikocoelho/", "/Users/kikocoelho")
+    assert !is_safe_workspace_to_sync("/", "/Users/kikocoelho")
+    assert is_safe_workspace_to_sync("/Users/kikocoelho/conductor/repos/Corona", "/Users/kikocoelho")
+}
+
+test "Mid-turn heuristic catches active Claude/Codex indicators" {
+    assert looks_mid_turn("Read checkout.ts\n✻ Working on step 3 of 8…\nesc to interrupt")
+    assert !looks_mid_turn("Done! All tests pass.\n❯ ")
+}
+
+test "Rsync outbound arguments always protect .env and respect .gitignore" {
+    let args = build_outbound_rsync_args(
+        "/Users/kikocoelho/project",
+        "boxd-rex.nyc.boxd",
+        "/Users/kikocoelho/project",
+        ["node_modules"],
+    )
+    assert args.contains("--filter=:- .gitignore")
+    assert args.contains("--exclude=.env")
+    assert args.contains("--exclude=.env.*")
+    assert args.contains("--exclude=.git/index.lock")
+    assert args.contains("--exclude=node_modules")
+    assert args[args.len() - 2] == "/Users/kikocoelho/project/"
+    assert args[args.len() - 1] == "boxd-rex.nyc.boxd:/Users/kikocoelho/project/"
+}
+
+test "HandoffState persists and loads round-trip in MemFs" {
+    provide { std.sys.MemFs } {
+        let file_path = "/tmp/corona-test/state.json"
+        let anchor = GitAnchor {
+            repo_root: "/Users/kikocoelho/repo",
+            branch: "main",
+            head_commit: "abc1234",
+            working_tree_hash: "deadbeef",
+            had_dirty_files: false,
+        }
+        let session = HandedOffSession {
+            agent: .Claude,
+            local_session_id: "session:local-1",
+            local_block_id: "block:local-1",
+            remote_session_id: "session:remote-1",
+            remote_block_id: "block:remote-1",
+            cwd: "/Users/kikocoelho/repo",
+            repo_root: .Some("/Users/kikocoelho/repo"),
+            git_anchor: .Some(anchor),
+            agent_session_id: .Some("uuid-1234"),
+            transcript_path: .Some("/Users/kikocoelho/.claude/projects/-Users-kikocoelho-repo/uuid-1234.jsonl"),
+            was_mid_turn: true,
+            handed_off_at: "2023-11-14T22:13:20Z",
+        }
+        let state = HandoffState {
+            active: true,
+            vm_name: "boxd-rex",
+            rex_host_label: "boxd-rex",
+            ssh_host: "boxd-rex.nyc.boxd",
+            handed_off_at: "2023-11-14T22:13:20Z",
+            sessions: [session],
+        }
+
+        state.save_to(file_path)?
+        let loaded = HandoffState.load_from(file_path)
+        assert loaded == .Some(state)
+
+        clear_state_at(file_path)
+        assert HandoffState.load_from(file_path) == .None
+    }
+}
+
+test "Resume command generation matches Rex/agent CLI flags" {
+    assert AgentKind.Agy.resume_command(.Some("conv-1"), []) == ["agy", "--resume", "conv-1"]
+    assert AgentKind.Agy.resume_command(.None, []) == ["agy", "--continue"]
+    assert AgentKind.Claude.resume_command(.Some("abc"), []) == ["claude", "--resume", "abc"]
+    assert AgentKind.Claude.resume_command(.None, []) == ["claude", "--continue"]
+    assert AgentKind.Codex.resume_command(.Some("xyz"), []) == ["codex", "resume", "xyz"]
+    assert AgentKind.Gemini.resume_command(.Some("g1"), []) == ["gemini", "--resume", "g1"]
+}
+
+test "Busy-only filter skips idle panes while preserving busy panes" {
+    let idle = DiscoveredAgentPane {
+        agent: .Agy,
+        session_id: "s1",
+        session_label: "sunlit-valley",
+        block_id: "b1",
+        pid: .Some(1),
+        cwd: "/Users/test",
+        agent_session_id: .None,
+        transcript_path: .None,
+        is_mid_turn: false,
+    }
+    let busy = DiscoveredAgentPane {
+        agent: .Claude,
+        session_id: "s2",
+        session_label: "feature",
+        block_id: "b2",
+        pid: .Some(2),
+        cwd: "/Users/test/app",
+        agent_session_id: .Some("u1"),
+        transcript_path: .None,
+        is_mid_turn: true,
+    }
+    assert filter_discoveries([idle.clone(), busy.clone()], .None, false).len() == 2
+    let filtered = filter_discoveries([idle, busy], .None, true)
+    assert filtered.len() == 1
+    assert filtered[0].block_id == "b2"
+}
+
+test "Config decodes legacy JSON missing onlyHandOffBusyAgents with safe default" {
+    let raw = r#"{"vmName":"boxd-rex","rexHostLabel":"boxd-rex","sshHost":"boxd-rex.nyc.boxd"}"#
+    let cfg = std.json.decode<CoronaConfig>(raw)?
+    assert cfg.vm_name == "boxd-rex"
+    assert cfg.only_hand_off_busy_agents
+    assert cfg.close_angle_threshold == 45.0
+    assert cfg.sleep_mode == .Hibernate
+}
+
+test "SHA-256 hex digest and shell quoting match standard expectations" {
+    assert sha256_hex("") == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    assert sha256_hex("hello") == "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+    assert shell_quote("a'b") == "'a'\\''b'"
+}

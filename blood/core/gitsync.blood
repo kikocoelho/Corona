@@ -1,0 +1,256 @@
+/// Git anchoring, SHA-256 working-tree fingerprinting, and multiplexed SSH/rsync synchronization.
+namespace corona.core
+
+@derive(Eq, Show)
+pub enum PullBackGitOutcome {
+    NoRemoteChanges,
+    AppliedCleanly { branch: str },
+    KeptOnBranch { branch: str, reason: str },
+    NonGitSynced,
+}
+
+priv const HEX_DIGITS: [u8; 16] = b"0123456789abcdef"
+
+/// Shared SSH multiplexing options so repeated ssh / rsync / git-fetch calls reuse one
+/// TCP+TLS+SSH connection (~50ms per op instead of ~2.5s per handshake).
+pub fn ssh_control_args() -> Vec<str> {
+    [
+        "-o", "BatchMode=yes",
+        "-o", "ConnectTimeout=5",
+        "-o", "StrictHostKeyChecking=accept-new",
+        "-o", "ControlMaster=auto",
+        "-o", "ControlPersist=120",
+        "-o", "ControlPath=/tmp/corona-ssh-%C",
+    ]
+}
+
+pub fn ssh_command_string() -> str {
+    let parts: Vec<str> = ["ssh"]
+    for a in ssh_control_args() {
+        parts.push(a.clone())
+    }
+    std.text.join(parts, " ")
+}
+
+pub fn shell_quote(value: str) -> str {
+    let escaped = value.replace("'", "'\\''")
+    "'$escaped'"
+}
+
+pub fn sha256_hex(input: str) -> str {
+    let digest: [u8; 32] = std.crypto.sha256(input)
+    let out = std.bytes.Bytes.with_capacity(64)
+    for b in digest {
+        let hi: u64 = (b >> 4u8).to_u64()
+        let lo: u64 = (b & 0x0fu8).to_u64()
+        out.push_byte(HEX_DIGITS[hi])
+        out.push_byte(HEX_DIGITS[lo])
+    }
+    out.to_str() ?? ""
+}
+
+pub fn find_repo_root(cwd: str) -> Option<str> needs { ProcessRunner } {
+    let res = try {
+        run_cmd("git", ["-C", cwd.clone(), "rev-parse", "--show-toplevel"], .None, [], 5.0)?
+    } catch {
+        ShellError.NonZeroExit { .. } | ShellError.TimedOut { .. } | ShellError.LaunchFailed { .. } => return .None,
+    }
+    if !res.succeeded() {
+        return .None
+    }
+    let path = res.stdout.trim()
+    if path.is_empty() { .None } else { .Some(path) }
+}
+
+pub fn capture_anchor(repo_root: str) -> GitAnchor needs { ProcessRunner } fails { ShellError } {
+    let head = run_checked("git", ["-C", repo_root.clone(), "rev-parse", "HEAD"], .None, [], 5.0)?.trim()
+
+    let branch_res = run_cmd("git", ["-C", repo_root.clone(), "symbolic-ref", "--short", "HEAD"], .None, [], 5.0)?
+    let branch = if branch_res.succeeded() {
+        branch_res.stdout.trim()
+    } else {
+        let short_len = if head.len() < 8 { head.len() } else { 8 }
+        let prefix: view str = head[0..short_len]
+        "detached-$prefix"
+    }
+
+    let status = run_checked("git", ["-C", repo_root.clone(), "status", "--porcelain"], .None, [], 10.0)?
+    let diff = run_checked("git", ["-C", repo_root.clone(), "diff", "HEAD"], .None, [], 10.0)?
+
+    let fingerprint = sha256_hex("$head\n---\n$status\n---\n$diff")
+    GitAnchor {
+        repo_root: repo_root.clone(),
+        branch,
+        head_commit: head,
+        working_tree_hash: fingerprint,
+        had_dirty_files: !status.trim().is_empty(),
+    }
+}
+
+/// Builds rsync arguments that sync tracked + untracked changes while keeping `.env*`
+/// and gitignored artifacts strictly on the Mac.
+pub fn build_outbound_rsync_args(
+    local_dir: str,
+    ssh_host: str,
+    remote_dir: str,
+    extra_excludes: Vec<str>,
+) -> Vec<str> {
+    let src = if local_dir.ends_with("/") { local_dir.clone() } else { "$local_dir/" }
+    let dst = if remote_dir.ends_with("/") { remote_dir.clone() } else { "$remote_dir/" }
+
+    let args: Vec<str> = [
+        "-az",
+        "-e", ssh_command_string(),
+        "--delete",
+        "--filter=:- .gitignore",
+        "--exclude=.env",
+        "--exclude=.env.*",
+        "--exclude=.git/index.lock",
+    ]
+    for pattern in extra_excludes {
+        if !pattern.is_empty() {
+            args.push("--exclude=$pattern")
+        }
+    }
+    args.push(src)
+    args.push("$ssh_host:$dst")
+    args
+}
+
+pub fn sync_directory_outbound(
+    local_dir: str,
+    ssh_host: str,
+    extra_excludes: Vec<str>,
+) needs { ProcessRunner } fails { ShellError } {
+    let mkdir_args = ssh_control_args()
+    mkdir_args.push(ssh_host.clone())
+    mkdir_args.push("mkdir -p ${shell_quote(local_dir)}")
+    let _ = run_checked("ssh", mkdir_args, .None, [], 15.0)?
+
+    let args = build_outbound_rsync_args(local_dir, ssh_host, local_dir, extra_excludes)
+    let _ = run_checked("rsync", args, .None, [], 60.0)?
+}
+
+pub fn sync_file_outbound(local_file: str, ssh_host: str) needs { ProcessRunner } fails { ShellError } {
+    let parent = (try std.path.parent(local_file)).ok() ?? "/"
+    let mkdir_args = ssh_control_args()
+    mkdir_args.push(ssh_host.clone())
+    mkdir_args.push("mkdir -p ${shell_quote(parent)}")
+    let _ = run_checked("ssh", mkdir_args, .None, [], 15.0)?
+
+    let _ = run_checked(
+        "rsync",
+        ["-az", "-e", ssh_command_string(), local_file.clone(), "$ssh_host:$local_file"],
+        .None,
+        [],
+        20.0,
+    )?
+}
+
+pub fn sync_file_inbound(remote_file: str, ssh_host: str) needs { ProcessRunner, std.sys.Fs } fails { ShellError, std.sys.IoError } {
+    if (try std.path.parent(remote_file)).ok() is .Some(parent) && !parent.is_empty() {
+        std.sys.Fs.make_dir_all(parent)?
+    }
+    let _ = run_checked(
+        "rsync",
+        ["-az", "-e", ssh_command_string(), "$ssh_host:$remote_file", remote_file.clone()],
+        .None,
+        [],
+        20.0,
+    )?
+}
+
+/// Commits any cloud-side edits onto a fresh `lid-handoff/<timestamp>` branch on `boxd-rex`.
+/// Returns `.None` if the remote repo has no changes relative to `anchor.head_commit`.
+pub fn commit_remote_changes(
+    ssh_host: str,
+    repo_root: str,
+    anchor: GitAnchor,
+    branch_suffix: str,
+) -> Option<str> needs { ProcessRunner } fails { ShellError } {
+    let branch_name = "lid-handoff/$branch_suffix"
+    let q_repo = shell_quote(repo_root)
+    let q_branch = shell_quote(branch_name)
+    let q_anchor_head = shell_quote(anchor.head_commit)
+
+    let script = """
+        set -e
+        cd $q_repo
+        DIRTY=$$(git status --porcelain)
+        CUR_HEAD=$$(git rev-parse HEAD)
+        if [ -z "$$DIRTY" ] && [ "$$CUR_HEAD" = $q_anchor_head ]; then
+            echo "CORONA_NO_CHANGES"
+            exit 0
+        fi
+        git checkout -B $q_branch
+        if [ -n "$$DIRTY" ]; then
+            git add -A -- . ':!.env' ':!.env.*'
+            if ! git diff --cached --quiet; then
+                git -c user.name="Corona Handoff" -c user.email="corona@local" commit -m "chore(corona): cloud handoff work from boxd-rex"
+            fi
+        fi
+        echo "CORONA_BRANCH:$branch_name"
+        """
+
+    let ssh_args = ssh_control_args()
+    ssh_args.push(ssh_host.clone())
+    ssh_args.push(script)
+    let out = run_checked("ssh", ssh_args, .None, [], 30.0)?
+    if out.contains("CORONA_NO_CHANGES") {
+        .None
+    } else {
+        .Some(branch_name)
+    }
+}
+
+/// Fetches the cloud branch safely into the local repo.
+/// Never overwrites local edits: applies automatically ONLY if local HEAD + working tree
+/// still match the exact lid-close anchor.
+pub fn pull_remote_branch(
+    ssh_host: str,
+    repo_root: str,
+    remote_branch: str,
+    anchor: GitAnchor,
+    auto_apply_when_clean: bool,
+) -> PullBackGitOutcome needs { ProcessRunner } fails { ShellError } {
+    let remote_url = "ssh://$ssh_host$repo_root"
+    let _ = run_checked(
+        "git",
+        ["-C", repo_root.clone(), "fetch", remote_url, "$remote_branch:refs/heads/$remote_branch"],
+        .None,
+        [EnvPair { key: "GIT_SSH_COMMAND", value: ssh_command_string() }],
+        30.0,
+    )?
+
+    let current_anchor = capture_anchor(repo_root)?
+    let local_unchanged = current_anchor == anchor
+
+    if !auto_apply_when_clean {
+        return .KeptOnBranch {
+            branch: remote_branch.clone(),
+            reason: "autoApplyWhenClean is disabled",
+        }
+    }
+    if !local_unchanged {
+        return .KeptOnBranch {
+            branch: remote_branch.clone(),
+            reason: "Local edits detected since lid-close — preserved safely on $remote_branch",
+        }
+    }
+    if anchor.had_dirty_files {
+        return .KeptOnBranch {
+            branch: remote_branch.clone(),
+            reason: "Local tree had uncommitted changes at handoff — cloud work saved on $remote_branch for clean merge",
+        }
+    }
+
+    let ff = run_cmd("git", ["-C", repo_root.clone(), "merge", "--ff-only", remote_branch.clone()], .None, [], 15.0)?
+    if ff.succeeded() {
+        .AppliedCleanly { branch: remote_branch.clone() }
+    } else {
+        .KeptOnBranch {
+            branch: remote_branch.clone(),
+            reason: "Fast-forward not possible — review and merge $remote_branch",
+        }
+    }
+}

@@ -1,0 +1,482 @@
+/// Rex Multiplex CLI client, AI agent detector, mid-turn heuristic, and transcript resolver.
+namespace corona.core
+
+@derive(std.Json, Eq, Show)
+pub struct RexSessionSummary {
+    @std.Json(rename: "session_id") pub session_id: str,
+    pub label: str,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct RexBlockSummary {
+    @std.Json(rename: "block_id") pub block_id: str,
+    pub label: Option<str> = .None,
+    @std.Json(rename: "window_id") pub window_id: Option<str> = .None,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct RexProc {
+    pub pid: Option<i64> = .None,
+    pub name: Option<str> = .None,
+    pub path: Option<str> = .None,
+    @std.Json(rename: "invoked_path") pub invoked_path: Option<str> = .None,
+    pub argv0: Option<str> = .None,
+    pub cwd: Option<str> = .None,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct RexProcessInfo {
+    pub foreground: Option<RexProc> = .None,
+    pub child: Option<RexProc> = .None,
+    pub ancestors: Option<Vec<RexProc>> = .None,
+    pub home: Option<str> = .None,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct RexHostDetail {
+    pub id: str,
+    pub label: str,
+    pub endpoints: Vec<str>,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct RexHostEntry {
+    pub host: RexHostDetail,
+}
+
+@derive(Eq, Show)
+pub struct DiscoveredAgentPane {
+    pub agent: AgentKind,
+    pub session_id: str,
+    pub session_label: str,
+    pub block_id: str,
+    pub pid: Option<i64>,
+    pub cwd: str,
+    pub agent_session_id: Option<str>,
+    pub transcript_path: Option<str>,
+    pub is_mid_turn: bool,
+}
+
+@derive(std.Json)
+priv struct SessionsResp {
+    sessions: Vec<RexSessionSummary>,
+}
+
+@derive(std.Json)
+priv struct BlocksResp {
+    blocks: Vec<RexBlockSummary>,
+}
+
+@derive(std.Json)
+priv struct CreateSessionWindow {
+    @std.Json(rename: "block_ids") block_ids: Option<Vec<str>> = .None,
+}
+
+@derive(std.Json)
+priv struct CreateSessionResp {
+    @std.Json(rename: "session_id") session_id: str,
+    @std.Json(rename: "initial_windows") initial_windows: Option<Vec<CreateSessionWindow>> = .None,
+}
+
+@derive(std.Json)
+priv struct RunBlockResp {
+    @std.Json(rename: "block_ids") block_ids: Vec<str>,
+}
+
+@derive(std.Json)
+priv struct HostsResp {
+    hosts: Vec<RexHostEntry>,
+}
+
+pub struct CreatedRexSession {
+    pub session_id: str,
+    pub block_id: Option<str>,
+}
+
+pub struct ResolvedTranscript {
+    pub session_id: Option<str>,
+    pub path: Option<str>,
+}
+
+pub struct RexClient {
+    pub binary: str,
+    pub host: Option<str> = .None,
+}
+
+pub fn RexClient.new(binary: str, host: Option<str>) -> RexClient {
+    RexClient { binary: binary.clone(), host: host.clone() }
+}
+
+pub fn RexClient.for_host(c: RexClient, host_label: str) -> RexClient {
+    RexClient { binary: c.binary.clone(), host: .Some(host_label.clone()) }
+}
+
+priv fn prefix_args(c: RexClient, args: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    if c.host is .Some(h) && !h.is_empty() {
+        out.push("-S")
+        out.push(h.clone())
+    }
+    for a in args {
+        out.push(a.clone())
+    }
+    out
+}
+
+pub fn RexClient.list_sessions(c: RexClient) -> Vec<RexSessionSummary> needs { ProcessRunner } fails { ShellError, std.json.Bad } {
+    let out = run_checked(c.binary, prefix_args(c, ["ls", "--json"]), .None, [], 15.0)?
+    let resp = std.json.decode<SessionsResp>(out)?
+    resp.sessions
+}
+
+pub fn RexClient.list_blocks(c: RexClient, session_id: str) -> Vec<RexBlockSummary> needs { ProcessRunner } fails { ShellError, std.json.Bad } {
+    let out = run_checked(
+        c.binary,
+        prefix_args(c, ["block", "ls", "-s", session_id.clone(), "--json"]),
+        .None,
+        [],
+        15.0,
+    )?
+    let resp = std.json.decode<BlocksResp>(out)?
+    resp.blocks
+}
+
+pub fn RexClient.inspect_process(c: RexClient, session_id: str, block_id: str) -> RexProcessInfo needs { ProcessRunner } fails { ShellError, std.json.Bad } {
+    let out = run_checked(
+        c.binary,
+        prefix_args(c, ["block", "call", "-s", session_id.clone(), "-b", block_id.clone(), "process"]),
+        .None,
+        [],
+        10.0,
+    )?
+    std.json.decode<RexProcessInfo>(out)?
+}
+
+pub fn RexClient.capture(c: RexClient, session_id: str, block_id: str, trim: bool) -> str needs { ProcessRunner } fails { ShellError } {
+    let args: Vec<str> = ["capture", "-s", session_id.clone(), "-b", block_id.clone()]
+    if trim {
+        args.push("--trim")
+    }
+    run_checked(c.binary, prefix_args(c, args), .None, [], 10.0)?
+}
+
+pub fn RexClient.send_key(c: RexClient, session_id: str, block_id: str, key: str) needs { ProcessRunner } fails { ShellError } {
+    let _ = run_checked(
+        c.binary,
+        prefix_args(c, ["send-key", "-s", session_id.clone(), "-b", block_id.clone(), key.clone()]),
+        .None,
+        [],
+        10.0,
+    )?
+}
+
+pub fn RexClient.send_text(c: RexClient, session_id: str, block_id: str, text: str, submit: bool) needs { ProcessRunner } fails { ShellError } {
+    let args: Vec<str> = ["send"]
+    if submit {
+        args.push("--submit")
+    }
+    args.push("-s")
+    args.push(session_id.clone())
+    args.push("-b")
+    args.push(block_id.clone())
+    args.push(text.clone())
+    let _ = run_checked(c.binary, prefix_args(c, args), .None, [], 10.0)?
+}
+
+pub fn RexClient.create_session(c: RexClient, label: str, cwd: str) -> CreatedRexSession needs { ProcessRunner } fails { ShellError, std.json.Bad } {
+    let out = run_checked(
+        c.binary,
+        prefix_args(c, ["new", label.clone(), "-c", cwd.clone(), "--json"]),
+        .None,
+        [],
+        20.0,
+    )?
+    let resp = std.json.decode<CreateSessionResp>(out)?
+    let first_block: Option<str> = match resp.initial_windows {
+        .Some(wins) => match wins.get_view(0) {
+            .Some(w) => match w.block_ids {
+                .Some(bids) => bids.get_cloned(0),
+                .None => .None,
+            },
+            .None => .None,
+        },
+        .None => .None,
+    }
+    CreatedRexSession {
+        session_id: resp.session_id,
+        block_id: first_block,
+    }
+}
+
+pub fn RexClient.run_in_session(
+    c: RexClient,
+    session_id: str,
+    cwd: str,
+    label: str,
+    command: Vec<str>,
+) -> str needs { ProcessRunner } fails { ShellError, std.json.Bad } {
+    let args: Vec<str> = ["run", "-s", session_id.clone(), "-c", cwd.clone(), "--label", label.clone(), "--json", "--"]
+    for part in command {
+        args.push(part.clone())
+    }
+    let out = run_checked(c.binary, prefix_args(c, args), .None, [], 20.0)?
+    let resp = std.json.decode<RunBlockResp>(out)?
+    resp.block_ids.get_cloned(0) ?? ""
+}
+
+pub fn RexClient.kill_session(c: RexClient, session_id: str) needs { ProcessRunner } fails { ShellError } {
+    let _ = run_checked(c.binary, prefix_args(c, ["kill", session_id.clone()]), .None, [], 15.0)?
+}
+
+pub fn RexClient.list_hosts(c: RexClient) -> Vec<RexHostEntry> needs { ProcessRunner } fails { ShellError, std.json.Bad } {
+    let out = run_checked(c.binary, ["hosts", "--json"], .None, [], 10.0)?
+    let resp = std.json.decode<HostsResp>(out)?
+    resp.hosts
+}
+
+pub fn RexClient.add_host(c: RexClient, label: str, endpoint: str) needs { ProcessRunner } fails { ShellError } {
+    let _ = run_checked(c.binary, ["hosts", "add", label.clone(), endpoint.clone()], .None, [], 15.0)?
+}
+
+priv fn ascii_lowercase(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let bs: [u8] = s
+    for b in bs {
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+/// Identifies whether a Rex foreground process is a supported AI coding agent.
+pub fn detect_agent(proc: RexProcessInfo) -> Option<AgentKind> {
+    let .Some(fg) = proc.foreground else { return .None }
+    let candidates: Vec<str> = []
+    if fg.name is .Some(v) { candidates.push(ascii_lowercase(v)) }
+    if fg.path is .Some(v) { candidates.push(ascii_lowercase(v)) }
+    if fg.invoked_path is .Some(v) { candidates.push(ascii_lowercase(v)) }
+    if fg.argv0 is .Some(v) { candidates.push(ascii_lowercase(v)) }
+
+    for text in candidates {
+        if text == "agy" || text.ends_with("/agy") || text.contains("antigravity") {
+            return .Some(.Agy)
+        }
+        if text == "claude" || text.ends_with("/claude") || text.contains("claude-code") {
+            return .Some(.Claude)
+        }
+        if text == "codex" || text.ends_with("/codex") {
+            return .Some(.Codex)
+        }
+        if text == "gemini" || text.ends_with("/gemini") {
+            return .Some(.Gemini)
+        }
+        if text == "opencode" || text.ends_with("/opencode") {
+            return .Some(.Opencode)
+        }
+        if text == "pi" || text.ends_with("/pi") {
+            return .Some(.Pi)
+        }
+        if text == "copilot" || text.ends_with("/copilot") {
+            return .Some(.Copilot)
+        }
+        if text == "crush" || text.ends_with("/crush") {
+            return .Some(.Crush)
+        }
+    }
+    .None
+}
+
+/// Encodes a local directory path the way Claude Code names `~/.claude/projects/<encoded>`.
+pub fn claude_encoded_project_dir(cwd: str) -> str {
+    let normalized = if cwd.ends_with("/") && cwd.len() > 1 {
+        let s: view str = cwd[0..cwd.len() - 1]
+        s.to_owned()
+    } else {
+        cwd.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(normalized.len())
+    let bs: [u8] = normalized
+    for b in bs {
+        if b == '/' || b == '_' || b == '.' {
+            out.push_byte('-')
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? normalized
+}
+
+/// Heuristic: detects whether a terminal capture looks mid-turn (spinner/thinking/working).
+pub fn looks_mid_turn(capture_text: str) -> bool {
+    let all_lines = capture_text.split("\n")
+    let start = if all_lines.len() > 12 { all_lines.len() - 12 } else { 0 }
+    let tail_lines: Vec<str> = []
+    for i in start..all_lines.len() {
+        tail_lines.push(all_lines[i].clone())
+    }
+    let tail = ascii_lowercase(std.text.join(tail_lines, "\n"))
+    let markers: Vec<str> = [
+        "esc to interrupt",
+        "thinking",
+        "working",
+        "running…",
+        "✻",
+        "⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏",
+    ]
+    for m in markers {
+        if tail.contains(m) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn newest_file_scan(dir: str, ext_dot: str, recursive: bool, mut best_path: Option<str>, mut best_ns: i64) needs { std.sys.Fs } {
+    let entries = try {
+        std.sys.Fs.list(dir)?
+    } catch {
+        std.sys.IoError { .. } => return,
+    }
+    for entry in entries {
+        let full = std.path.join(dir, entry.name)
+        if entry.kind == .Dir && recursive {
+            newest_file_scan(full, ext_dot, true, mut best_path, mut best_ns)
+        } else if entry.kind == .File && entry.name.ends_with(ext_dot) {
+            let st = try {
+                std.sys.Fs.stat(full)?
+            } catch {
+                std.sys.IoError { .. } => continue,
+            }
+            if st.modified.ns > best_ns {
+                best_ns = st.modified.ns
+                best_path = .Some(full)
+            }
+        }
+    }
+}
+
+priv fn newest_file(dir: str, ext: str, recursive: bool) -> Option<str> needs { std.sys.Fs } {
+    let best_path: Option<str> = .None
+    let best_ns: i64 = -9223372036854775807i64
+    newest_file_scan(dir, ".$ext", recursive, mut best_path, mut best_ns)
+    best_path
+}
+
+/// Resolves the most likely active session UUID + transcript file for Claude Code, Codex, or Antigravity CLI.
+pub fn resolve_transcript(
+    agent: AgentKind,
+    cwd: str,
+    pid: Option<i64>,
+    home: str,
+) -> ResolvedTranscript needs { ProcessRunner, std.sys.Fs } {
+    // First try lsof on the exact PID for an open transcript/conversation DB.
+    if pid is .Some(p) {
+        let lsof = try {
+            run_cmd("lsof", ["-Fn", "-p", "$p"], .None, [], 4.0)?
+        } catch {
+            ShellError.NonZeroExit { .. } | ShellError.TimedOut { .. } | ShellError.LaunchFailed { .. } =>
+                CommandResult { exit_code: 1, stdout: "", stderr: "" },
+        }
+        if lsof.succeeded() {
+            for line in lsof.stdout.split("\n") {
+                if !line.starts_with("n") {
+                    continue
+                }
+                let path_view: view str = line[1..]
+                let path = path_view.to_owned()
+                if path.ends_with(".jsonl")
+                    && (path.contains("/.claude/projects/") || path.contains("/.codex/sessions/"))
+                {
+                    let id = strip_extension(last_path_component(path))
+                    return ResolvedTranscript { session_id: .Some(id), path: .Some(path) }
+                }
+                if agent == .Agy
+                    && path.contains("/.gemini/antigravity-cli/conversations/")
+                    && (path.ends_with(".db") || path.ends_with(".db-wal"))
+                {
+                    let base_path = if path.ends_with(".db-wal") {
+                        let s: view str = path[0..path.len() - 4]
+                        s.to_owned()
+                    } else {
+                        path
+                    }
+                    let id = strip_extension(last_path_component(base_path))
+                    return ResolvedTranscript { session_id: .Some(id), path: .Some(base_path) }
+                }
+            }
+        }
+    }
+
+    // Fallback for Claude Code: newest .jsonl under ~/.claude/projects/<encoded-cwd>/
+    if agent == .Claude {
+        let encoded = claude_encoded_project_dir(cwd)
+        let dir = "$home/.claude/projects/$encoded"
+        if newest_file(dir, "jsonl", false) is .Some(newest) {
+            let id = strip_extension(last_path_component(newest))
+            return ResolvedTranscript { session_id: .Some(id), path: .Some(newest) }
+        }
+    }
+
+    // Fallback for Codex: newest .jsonl under ~/.codex/sessions/
+    if agent == .Codex {
+        let dir = "$home/.codex/sessions"
+        if newest_file(dir, "jsonl", true) is .Some(newest) {
+            let id = strip_extension(last_path_component(newest))
+            return ResolvedTranscript { session_id: .Some(id), path: .Some(newest) }
+        }
+    }
+
+    ResolvedTranscript { session_id: .None, path: .None }
+}
+
+/// Scans all local Rex sessions and returns every pane actively running a supported AI agent.
+pub fn RexClient.discover_active_agents(c: RexClient, home: str) -> Vec<DiscoveredAgentPane> needs { ProcessRunner, std.sys.Fs } fails { ShellError, std.json.Bad } {
+    let sessions = c.list_sessions()?
+    let found: Vec<DiscoveredAgentPane> = []
+
+    for session in sessions {
+        let blocks = try {
+            c.list_blocks(session.session_id)?
+        } catch {
+            ShellError.NonZeroExit { .. } | ShellError.TimedOut { .. } | ShellError.LaunchFailed { .. } | std.json.Bad { .. } => continue,
+        }
+        for block in blocks {
+            let proc = try {
+                c.inspect_process(session.session_id, block.block_id)?
+            } catch {
+                ShellError.NonZeroExit { .. } | ShellError.TimedOut { .. } | ShellError.LaunchFailed { .. } | std.json.Bad { .. } => continue,
+            }
+            let .Some(agent) = detect_agent(proc) else { continue }
+            let cwd = match proc.foreground {
+                .Some(fg) => (fg.cwd ?? home).clone(),
+                .None => home.clone(),
+            }
+            let pid: Option<i64> = match proc.foreground {
+                .Some(fg) => fg.pid,
+                .None => .None,
+            }
+            let screen_opt: Option<str> = try {
+                .Some(c.capture(session.session_id, block.block_id, true)?)
+            } catch {
+                ShellError.NonZeroExit { .. } | ShellError.TimedOut { .. } | ShellError.LaunchFailed { .. } => .None,
+            }
+            let screen = screen_opt ?? ""
+            let transcript = resolve_transcript(agent, cwd, pid, home)
+            found.push(DiscoveredAgentPane {
+                agent,
+                session_id: session.session_id.clone(),
+                session_label: session.label.clone(),
+                block_id: block.block_id.clone(),
+                pid,
+                cwd,
+                agent_session_id: transcript.session_id,
+                transcript_path: transcript.path,
+                is_mid_turn: looks_mid_turn(screen),
+            })
+        }
+    }
+    found
+}

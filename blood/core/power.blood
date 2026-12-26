@@ -1,0 +1,59 @@
+/// macOS IOKit power management (`IORegisterForSystemPower` + `NSWorkspaceDidWakeNotification`)
+/// for crash-safe sleep deferral up to 28s while hand-off executes.
+namespace corona.core
+
+pub shareable extern service MacPowerSys {
+    @target(os = "macos")
+    fn start(max_hold_seconds: f64) -> u8 = "corona_power_start"
+
+    @target(os = "macos")
+    fn stop() = "corona_power_stop"
+
+    @target(os = "macos")
+    fn poll_event(mut out_token: u64) -> i32 = "corona_power_poll_event"
+
+    @target(os = "macos")
+    fn allow_sleep(token: u64) = "corona_power_allow_sleep"
+}
+
+@derive(Copy, Eq, Show)
+pub enum PowerEvent {
+    None,
+    SystemWillSleep { token: u64 },
+    SystemDidWake,
+}
+
+pub fn power_gate_start(max_hold_seconds: f64) -> bool needs { MacPowerSys } {
+    if std.os.target() is .MacOs {
+        MacPowerSys.start(max_hold_seconds) != 0u8
+    } else {
+        false
+    }
+}
+
+pub fn power_gate_stop() needs { MacPowerSys } {
+    if std.os.target() is .MacOs {
+        MacPowerSys.stop()
+    }
+}
+
+pub fn power_gate_poll() -> PowerEvent needs { MacPowerSys } {
+    if !(std.os.target() is .MacOs) {
+        return .None
+    }
+    let token: u64 = 0
+    let kind = MacPowerSys.poll_event(mut token)
+    if kind == 1i32 {
+        .SystemWillSleep { token }
+    } else if kind == 2i32 {
+        .SystemDidWake
+    } else {
+        .None
+    }
+}
+
+pub fn power_gate_allow_sleep(token: u64) needs { MacPowerSys } {
+    if std.os.target() is .MacOs {
+        MacPowerSys.allow_sleep(token)
+    }
+}

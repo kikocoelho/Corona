@@ -1,0 +1,110 @@
+/// Process runner tests matching Swift's `SystemProcessRunnerTests`.
+namespace corona.core
+
+test "Returns all output from commands that print more than a pipe can hold" {
+    provide { std.sys.Host } {
+        let base_env = capture_base_env()
+        provide { ProcessRunner.Live(move base_env) } {
+            let result = run_cmd(
+                "/bin/sh",
+                ["-c", "head -c 1000000 /dev/zero | tr '\\0' o; head -c 1000000 /dev/zero | tr '\\0' e >&2"],
+                .None,
+                [],
+                10.0,
+            )?
+            assert result.succeeded()
+            assert result.stdout.len() == 1_000_000
+            assert result.stderr.len() == 1_000_000
+        }
+    }
+}
+
+test "Kills a timed-out command that ignores SIGTERM" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("corona-timeout")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let pid_file = tmp.join("stubborn.pid")?
+
+        let base_env = capture_base_env()
+        provide { ProcessRunner.Live(move base_env) } {
+            let timed_out = try {
+                let _ = run_cmd(
+                    "/bin/sh",
+                    ["-c", r#"trap '' TERM; echo $$ > "$0"; while :; do sleep 0.1; done"#, pid_file.clone()],
+                    .None,
+                    [],
+                    1.0,
+                )?
+                false
+            } catch {
+                ShellError.TimedOut { .. } => true,
+                ShellError.NonZeroExit { .. } | ShellError.LaunchFailed { .. } => false,
+            }
+            assert timed_out
+        }
+
+        let pid_text = std.sys.Fs.read_text(pid_file)?.trim()
+        let pid = std.num.parse_u64(pid_text)?
+
+        // Verify the process is actually dead (kill(pid, 0) fails with ESRCH).
+        let alive = true
+        for _ in 0..40 {
+            let still_up = try {
+                std.sys.Process.kill(pid, 0i32)?
+                true
+            } catch {
+                std.os.Errno { .. } => false,
+            }
+            if !still_up {
+                alive = false
+                break
+            }
+            std.time.sleep(std.time.millis(50))
+        }
+        assert !alive
+    }
+}
+
+test "Does not wait for a background child that keeps the output pipe open" {
+    provide { std.sys.Host } {
+        let base_env = capture_base_env()
+        provide { ProcessRunner.Live(move base_env) } {
+            let start = std.sys.Clock.now()
+            let result = run_cmd(
+                "/bin/sh",
+                ["-c", "sleep 8 & echo done"],
+                .None,
+                [],
+                20.0,
+            )?
+            let elapsed_ms = (std.sys.Clock.now() - start) / 1_000_000
+            assert result.stdout == "done\n"
+            assert elapsed_ms < 6000
+        }
+    }
+}
+
+test "Reports exit code, stderr, and launch failures" {
+    provide { std.sys.Host } {
+        let base_env = capture_base_env()
+        provide { ProcessRunner.Live(move base_env) } {
+            let result = run_cmd(
+                "/bin/sh",
+                ["-c", "echo oops >&2; exit 3"],
+                .None,
+                [],
+                10.0,
+            )?
+            assert result == CommandResult { exit_code: 3i32, stdout: "", stderr: "oops\n" }
+
+            let failed = try {
+                let _ = run_cmd("/nonexistent/corona-test", [], .None, [], 5.0)?
+                false
+            } catch {
+                ShellError.LaunchFailed { .. } => true,
+                ShellError.NonZeroExit { .. } | ShellError.TimedOut { .. } => false,
+            }
+            assert failed
+        }
+    }
+}

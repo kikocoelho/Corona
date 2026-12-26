@@ -1,0 +1,904 @@
+/// Core Corona handoff orchestrator: status, doctor, hand_over (`up`), and pull_back (`down`).
+namespace corona.core
+
+@derive(Eq, Show)
+pub struct HandoffProgress {
+    pub elapsed_seconds: f64,
+    pub step: str,
+    pub detail: str,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct LocalAgentSummary {
+    @std.Json(rename_all: "camelCase") pub agent: AgentKind,
+    pub session_label: str,
+    pub block_id: str,
+    pub cwd: str,
+    @std.Json(omit_empty) pub agent_session_id: Option<str> = .None,
+    pub is_mid_turn: bool = false,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CoronaStatusSnapshot {
+    @std.Json(rename_all: "camelCase", omit_empty) pub lid_angle: Option<f64> = .None,
+    pub has_external_display: bool = false,
+    pub vm_name: str,
+    pub vm_status: str,
+    @std.Json(omit_empty) pub vm_size: Option<str> = .None,
+    pub local_agents: Vec<LocalAgentSummary>,
+    @std.Json(omit_empty) pub active_handoff: Option<HandoffState> = .None,
+}
+
+@derive(Eq, Show)
+pub struct DoctorCheck {
+    pub name: str,
+    pub ok: bool,
+    pub detail: str,
+    pub fix_hint: Option<str> = .None,
+}
+
+@derive(Eq, Show)
+pub struct HandOverResult {
+    pub dry_run: bool,
+    pub elapsed_seconds: f64,
+    pub handed_off_sessions: Vec<HandedOffSession>,
+    pub skipped_reason: Option<str> = .None,
+}
+
+@derive(Eq, Show)
+pub struct PullBackSessionOutcome {
+    pub session: HandedOffSession,
+    pub git_outcome: PullBackGitOutcome,
+}
+
+@derive(Eq, Show)
+pub struct PullBackResult {
+    pub dry_run: bool,
+    pub elapsed_seconds: f64,
+    pub outcomes: Vec<PullBackSessionOutcome>,
+    pub vm_final_status: str,
+}
+
+priv struct AnchorEntry {
+    repo_root: Option<str>,
+    anchor: Option<GitAnchor>,
+}
+
+pub struct HandoffEngine {
+    pub config: CoronaConfig,
+    pub rex: RexClient,
+    pub boxd: BoxdClient,
+    pub state_file: str,
+    pub home: str,
+}
+
+pub fn HandoffEngine.new(config: CoronaConfig) -> HandoffEngine needs { std.sys.Env, std.sys.Fs } {
+    let rex_bin = config.resolved_rex_binary()
+    let boxd_bin = config.resolved_boxd_binary()
+    HandoffEngine {
+        config: config.clone(),
+        rex: RexClient.new(rex_bin, .None),
+        boxd: BoxdClient.new(boxd_bin),
+        state_file: state_path(),
+        home: home_dir(),
+    }
+}
+
+/// Filters discovered panes by optional session label/ID and busy-only preference.
+pub fn filter_discoveries(
+    panes: Vec<DiscoveredAgentPane>,
+    session_filter: Option<str>,
+    only_busy: bool,
+) -> Vec<DiscoveredAgentPane> {
+    let out: Vec<DiscoveredAgentPane> = []
+    for p in panes {
+        let matches_session = match session_filter {
+            .Some(f) if !f.is_empty() => p.session_id == f || p.session_label == f,
+            _ => true,
+        }
+        if !matches_session {
+            continue
+        }
+        if only_busy && !p.is_mid_turn {
+            continue
+        }
+        out.push(p.clone())
+    }
+    out
+}
+
+/// Prevents accidentally running `rsync --delete` against `/` or the entire home directory `~`.
+pub fn is_safe_workspace_to_sync(path: str, home_path: str) -> bool {
+    let norm_path = strip_trailing_slashes(std.path.normalize(path))
+    let norm_home = strip_trailing_slashes(std.path.normalize(home_path))
+    if norm_path == "/" || norm_path == "/Users" || norm_path == "/home" || norm_path == "/tmp" || norm_path == "/var" {
+        return false
+    }
+    norm_path != norm_home
+}
+
+pub fn HandoffEngine.status(
+    e: HandoffEngine,
+    read_lid: bool,
+) -> CoronaStatusSnapshot needs { Hardware, ProcessRunner, std.sys.Fs, std.tasks.Tasks } {
+    let angle: Option<f64> = if read_lid {
+        let sensor = LidAngleSensor.new()
+        let a = sensor.read_angle()
+        sensor.close()
+        a
+    } else {
+        .None
+    }
+    let external_display = has_external_display()
+
+    let vm_name = e.config.vm_name.clone()
+    let boxd = BoxdClient { binary: e.boxd.binary.clone() }
+    let rex = RexClient { binary: e.rex.binary.clone(), host: e.rex.host.clone() }
+    let home = e.home.clone()
+
+    // Fetch Boxd VM status and local Rex agents concurrently via Blood structured concurrency.
+    let (vm_info, agents) = all {
+        {
+            let res: Option<BoxdMachineInfo> = try {
+                Option.Some(boxd.get_machine(vm_name)?)
+            } catch {
+                ShellError.NonZeroExit { .. } | ShellError.TimedOut { .. } | ShellError.LaunchFailed { .. } | std.json.Bad { .. } => Option.None,
+            }
+            res
+        },
+        {
+            let res: Vec<DiscoveredAgentPane> = try {
+                rex.discover_active_agents(home)?
+            } catch {
+                ShellError.NonZeroExit { .. } | ShellError.TimedOut { .. } | ShellError.LaunchFailed { .. } | std.json.Bad { .. } => [],
+            }
+            res
+        },
+    }
+
+    let active_state = HandoffState.load_from(e.state_file)
+    let summaries: Vec<LocalAgentSummary> = []
+    for a in agents {
+        summaries.push(LocalAgentSummary {
+            agent: a.agent,
+            session_label: a.session_label.clone(),
+            block_id: a.block_id.clone(),
+            cwd: a.cwd.clone(),
+            agent_session_id: a.agent_session_id.clone(),
+            is_mid_turn: a.is_mid_turn,
+        })
+    }
+
+    let vm_status = match vm_info {
+        .Some(info) => info.status.clone(),
+        .None => "unreachable",
+    }
+    let vm_size: Option<str> = match vm_info {
+        .Some(info) => info.size.clone(),
+        .None => .None,
+    }
+
+    CoronaStatusSnapshot {
+        lid_angle: angle,
+        has_external_display: external_display,
+        vm_name: e.config.vm_name.clone(),
+        vm_status,
+        vm_size,
+        local_agents: summaries,
+        active_handoff: active_state,
+    }
+}
+
+pub fn HandoffEngine.doctor(
+    e: HandoffEngine,
+    fix: bool,
+) -> Vec<DoctorCheck> needs { Hardware, ProcessRunner, std.sys.Clock } {
+    let checks: Vec<DoctorCheck> = []
+
+    // 1. Lid sensor
+    let sensor = LidAngleSensor.new()
+    if sensor.read_angle() is .Some(angle) {
+        checks.push(DoctorCheck {
+            name: "Lid angle sensor",
+            ok: true,
+            detail: "Available (current angle: ${format_f64_int(angle)}°)",
+            fix_hint: .None,
+        })
+    } else {
+        checks.push(DoctorCheck {
+            name: "Lid angle sensor",
+            ok: false,
+            detail: "Not detected on this Mac (manual 'Hand over now' still works)",
+            fix_hint: .None,
+        })
+    }
+    sensor.close()
+
+    // 2. Rex CLI & local server
+    let rex_bin = e.rex.binary.clone()
+    let rex_ok = try {
+        let _ = e.rex.list_sessions()?
+        true
+    } catch {
+        ShellError.NonZeroExit { .. } | ShellError.TimedOut { .. } | ShellError.LaunchFailed { .. } | std.json.Bad { .. } => false,
+    }
+    checks.push(DoctorCheck {
+        name: "Local Rex server",
+        ok: rex_ok,
+        detail: if rex_ok { "Connected via $rex_bin" } else { "Cannot reach local Rex server ($rex_bin)" },
+        fix_hint: if rex_ok { .None } else { .Some("Open Rex.app to start the local Rex server.") },
+    })
+
+    // 3. Boxd CLI & VM
+    let vm_info: Option<BoxdMachineInfo> = try {
+        .Some(e.boxd.get_machine(e.config.vm_name)?)
+    } catch {
+        ShellError.NonZeroExit { .. } | ShellError.TimedOut { .. } | ShellError.LaunchFailed { .. } | std.json.Bad { .. } => .None,
+    }
+    match vm_info {
+        .Some(info) => {
+            let sz = info.size ?? ""
+            let ssh = info.ssh ?? e.config.ssh_host.clone()
+            checks.push(DoctorCheck {
+                name: "Boxd VM (${e.config.vm_name})",
+                ok: true,
+                detail: "${info.status} · $sz · $ssh",
+                fix_hint: .None,
+            })
+        },
+        .None => {
+            checks.push(DoctorCheck {
+                name: "Boxd VM (${e.config.vm_name})",
+                ok: false,
+                detail: "Not found or boxd CLI not authenticated",
+                fix_hint: .Some("Run `boxd auth login` and verify `boxd machine list`."),
+            })
+        },
+    }
+
+    // 4. Rex host registration for boxd-rex
+    let hosts: Vec<RexHostEntry> = try {
+        e.rex.list_hosts()?
+    } catch {
+        ShellError.NonZeroExit { .. } | ShellError.TimedOut { .. } | ShellError.LaunchFailed { .. } | std.json.Bad { .. } => [],
+    }
+    let host_registered = has_rex_host(hosts, e.config.rex_host_label)
+    if !host_registered && fix && rex_ok {
+        let _ = try e.rex.add_host(e.config.rex_host_label, "ssh://${e.config.ssh_host}")
+        let refreshed: Vec<RexHostEntry> = try {
+            e.rex.list_hosts()?
+        } catch {
+            ShellError.NonZeroExit { .. } | ShellError.TimedOut { .. } | ShellError.LaunchFailed { .. } | std.json.Bad { .. } => [],
+        }
+        host_registered = has_rex_host(refreshed, e.config.rex_host_label)
+    }
+    checks.push(DoctorCheck {
+        name: "Rex remote host (${e.config.rex_host_label})",
+        ok: host_registered,
+        detail: if host_registered {
+            "Registered -> ssh://${e.config.ssh_host}"
+        } else {
+            "Not registered in `rex hosts`"
+        },
+        fix_hint: if host_registered {
+            .None
+        } else {
+            .Some("\"$rex_bin\" hosts add ${e.config.rex_host_label} ssh://${e.config.ssh_host}")
+        },
+    })
+
+    // 5. Optional path-mirror symlink check
+    let local_home = e.home.clone()
+    let vm_running = match vm_info {
+        .Some(info) => info.status == "running",
+        .None => false,
+    }
+    if vm_running || fix {
+        if !vm_running && fix {
+            let _woke: bool = try {
+                let _ = e.boxd.ensure_running(e.config.vm_name)?
+                e.boxd.wait_for_ssh(e.config.ssh_host, 20.0)?
+                true
+            } catch {
+                ShellError.NonZeroExit { .. } | ShellError.TimedOut { .. } | ShellError.LaunchFailed { .. } | std.json.Bad { .. } => false,
+            }
+        }
+        let check_cmd = "test -e ${shell_quote(local_home)} && echo OK || echo MISSING"
+        let symlink_ok = check_remote_ok(e.config.ssh_host, check_cmd)
+        if !symlink_ok && fix {
+            let parent_dir = (try std.path.parent(local_home)).ok() ?? "/Users"
+            let create_cmd = "sudo mkdir -p ${shell_quote(parent_dir)} && sudo ln -sfn \"$$HOME\" ${shell_quote(local_home)}"
+            let _ = try run_cmd("ssh", ["-o", "BatchMode=yes", e.config.ssh_host.clone(), create_cmd], .None, [], 15.0)
+            symlink_ok = check_remote_ok(e.config.ssh_host, check_cmd)
+        }
+        checks.push(DoctorCheck {
+            name: "Path-mirror symlink ($local_home)",
+            ok: symlink_ok,
+            detail: if symlink_ok {
+                "$local_home -> /home/boxd present (Claude/Codex JSONL resumes verbatim)"
+            } else {
+                "Missing on ${e.config.vm_name}"
+            },
+            fix_hint: if symlink_ok {
+                .None
+            } else {
+                .Some("ssh ${e.config.ssh_host} 'sudo mkdir -p /Users && sudo ln -sfn \"$$HOME\" $local_home'")
+            },
+        })
+    } else {
+        let st = match vm_info {
+            .Some(info) => info.status.clone(),
+            .None => "asleep",
+        }
+        checks.push(DoctorCheck {
+            name: "Path-mirror symlink ($local_home)",
+            ok: true,
+            detail: "Skipped while ${e.config.vm_name} is $st (run `corona doctor --fix` to wake & verify)",
+            fix_hint: .None,
+        })
+    }
+
+    checks
+}
+
+priv fn has_rex_host(hosts: Vec<RexHostEntry>, label: str) -> bool {
+    for h in hosts {
+        if h.host.label == label {
+            return true
+        }
+    }
+    false
+}
+
+priv fn check_remote_ok(ssh_host: str, cmd: str) -> bool needs { ProcessRunner } {
+    let res = try {
+        run_cmd("ssh", ["-o", "BatchMode=yes", "-o", "ConnectTimeout=5", ssh_host.clone(), cmd.clone()], .None, [], 10.0)?
+    } catch {
+        ShellError.NonZeroExit { .. } | ShellError.TimedOut { .. } | ShellError.LaunchFailed { .. } => return false,
+    }
+    res.succeeded() && res.stdout.contains("OK")
+}
+
+priv fn elapsed_secs(start_ns: u64) -> f64 needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if now <= start_ns {
+        return 0.0
+    }
+    (now - start_ns).to_f64() / 1_000_000_000.0
+}
+
+/// Hands off active AI coding agent panes in local Rex to `boxd-rex`.
+pub fn HandoffEngine.hand_over(
+    e: HandoffEngine,
+    dry_run: bool,
+    session_filter: Option<str>,
+    only_busy: bool,
+    on_progress: HandoffProgress -> (),
+) -> HandOverResult needs { ProcessRunner, std.sys.Clock, std.sys.Fs } fails { ShellError, std.json.Bad, std.sys.IoError } {
+    let started_ns = std.sys.Clock.now()
+
+    if HandoffState.load_from(e.state_file) is .Some(existing) && existing.active {
+        return HandOverResult {
+            dry_run,
+            elapsed_seconds: elapsed_secs(started_ns),
+            handed_off_sessions: existing.sessions,
+            skipped_reason: .Some("Handoff already active on ${existing.vm_name} (${existing.sessions.len()} session(s))."),
+        }
+    }
+
+    on_progress(HandoffProgress {
+        elapsed_seconds: elapsed_secs(started_ns),
+        step: "Discover",
+        detail: "Scanning local Rex panes for active agents…",
+    })
+    let all_discovered = e.rex.discover_active_agents(e.home)?
+    let session_matched = filter_discoveries(all_discovered, session_filter, false)
+    let discovered = filter_discoveries(session_matched, .None, only_busy)
+    if discovered.is_empty() {
+        let reason = if only_busy && !session_matched.is_empty() {
+            "All ${session_matched.len()} local Rex agent(s) are idle — skipping wake."
+        } else if session_filter is .Some(f) {
+            "No active agent panes found in Rex session '$f'."
+        } else {
+            "No active Antigravity/Claude/Codex/Gemini/OpenCode panes found in local Rex."
+        }
+        return HandOverResult {
+            dry_run,
+            elapsed_seconds: elapsed_secs(started_ns),
+            handed_off_sessions: [],
+            skipped_reason: .Some(reason),
+        }
+    }
+
+    let found_labels: Vec<str> = []
+    for p in discovered {
+        found_labels.push("${p.agent.display_name()} in ${last_path_component(p.cwd)}")
+    }
+    on_progress(HandoffProgress {
+        elapsed_seconds: elapsed_secs(started_ns),
+        step: "Discover",
+        detail: "Found ${discovered.len()} active agent pane(s): ${std.text.join(found_labels, ", ")}",
+    })
+
+    if dry_run {
+        let now_str = now_iso8601_utc()
+        let preview: Vec<HandedOffSession> = []
+        for pane in discovered {
+            preview.push(HandedOffSession {
+                agent: pane.agent,
+                local_session_id: pane.session_id.clone(),
+                local_block_id: pane.block_id.clone(),
+                remote_session_id: "dry-run-session",
+                remote_block_id: "dry-run-block",
+                cwd: pane.cwd.clone(),
+                repo_root: .None,
+                git_anchor: .None,
+                agent_session_id: pane.agent_session_id.clone(),
+                transcript_path: pane.transcript_path.clone(),
+                was_mid_turn: pane.is_mid_turn,
+                handed_off_at: now_str.clone(),
+            })
+        }
+        return HandOverResult {
+            dry_run: true,
+            elapsed_seconds: elapsed_secs(started_ns),
+            handed_off_sessions: preview,
+            skipped_reason: .None,
+        }
+    }
+
+    // Wake VM and verify SSH before interrupting any local agent pane.
+    on_progress(HandoffProgress {
+        elapsed_seconds: elapsed_secs(started_ns),
+        step: "Wake VM",
+        detail: "Waking ${e.config.vm_name}…",
+    })
+    let _ = e.boxd.ensure_running(e.config.vm_name)?
+    e.boxd.wait_for_ssh(e.config.ssh_host, 20.0)?
+    on_progress(HandoffProgress {
+        elapsed_seconds: elapsed_secs(started_ns),
+        step: "Wake VM",
+        detail: "${e.config.vm_name} awake and answering SSH",
+    })
+
+    // Batch remote preflight in ONE multiplexed SSH call.
+    let local_home = e.home.clone()
+    let parent_dir = (try std.path.parent(local_home)).ok() ?? "/Users"
+    let unique_bins: Vec<str> = []
+    for p in discovered {
+        let raw = p.agent.raw_name()
+        if !unique_bins.contains(raw) {
+            unique_bins.push(raw)
+        }
+    }
+    unique_bins.sort()
+
+    let bin_checks: Vec<str> = []
+    for bin in unique_bins {
+        bin_checks.push("command -v ${shell_quote(bin)} >/dev/null 2>&1 && echo BIN_OK:$bin || true")
+    }
+    let preflight_script = "test -e ${shell_quote(local_home)} || (sudo mkdir -p ${shell_quote(parent_dir)} && sudo ln -sfn \"$$HOME\" ${shell_quote(local_home)}) || true\n${std.text.join(bin_checks, "; ")}"
+
+    let preflight_args = ssh_control_args()
+    preflight_args.push(e.config.ssh_host.clone())
+    preflight_args.push(preflight_script)
+    let preflight_opt: Option<str> = try {
+        let r = run_cmd("ssh", preflight_args, .None, [], 12.0)?
+        .Some(r.stdout)
+    } catch {
+        ShellError.NonZeroExit { .. } | ShellError.TimedOut { .. } | ShellError.LaunchFailed { .. } => .None,
+    }
+    let preflight_out = preflight_opt ?? ""
+    let available_bins: Set<str> = Set.new()
+    for line in preflight_out.split("\n") {
+        if line.starts_with("BIN_OK:") {
+            let tail: view str = line[7..]
+            let _ = available_bins.insert(tail.to_owned().trim())
+        }
+    }
+
+    let eligible: Vec<DiscoveredAgentPane> = []
+    for pane in discovered {
+        if available_bins.contains(pane.agent.raw_name()) {
+            eligible.push(pane.clone())
+        } else {
+            on_progress(HandoffProgress {
+                elapsed_seconds: elapsed_secs(started_ns),
+                step: "Skip",
+                detail: "${pane.agent.display_name()}: '${pane.agent.raw_name()}' is not installed on ${e.config.vm_name} — keeping local pane untouched",
+            })
+        }
+    }
+
+    if eligible.is_empty() {
+        return HandOverResult {
+            dry_run: false,
+            elapsed_seconds: elapsed_secs(started_ns),
+            handed_off_sessions: [],
+            skipped_reason: .Some("None of the discovered local agents (${std.text.join(unique_bins, ", ")}) are installed on ${e.config.vm_name}."),
+        }
+    }
+
+    // Capture git anchors & cleanly exit eligible local agents so transcripts flush to disk.
+    let anchors: Map<str, AnchorEntry> = Map.new()
+    for pane in eligible {
+        let repo_root = find_repo_root(pane.cwd)
+        let anchor: Option<GitAnchor> = match repo_root {
+            .Some(root) => try {
+                .Some(capture_anchor(root)?)
+            } catch {
+                ShellError.NonZeroExit { .. } | ShellError.TimedOut { .. } | ShellError.LaunchFailed { .. } => .None,
+            },
+            .None => .None,
+        }
+        anchors.insert(pane.block_id.clone(), AnchorEntry { repo_root, anchor })
+
+        if pane.is_mid_turn {
+            let _ = try e.rex.send_key(pane.session_id, pane.block_id, "escape")
+            std.time.sleep(std.time.millis(350))
+        }
+        if pane.agent == .Claude {
+            let _ = try e.rex.send_text(pane.session_id, pane.block_id, "/exit", true)
+            std.time.sleep(std.time.millis(350))
+        } else {
+            let _ = try e.rex.send_key(pane.session_id, pane.block_id, "ctrl+c")
+            std.time.sleep(std.time.millis(200))
+            let _ = try e.rex.send_key(pane.session_id, pane.block_id, "ctrl+c")
+            std.time.sleep(std.time.millis(200))
+            let _ = try e.rex.send_key(pane.session_id, pane.block_id, "ctrl+d")
+        }
+    }
+
+    // Sync unique project directories + transcripts.
+    let synced_dirs: Set<str> = Set.new()
+    let claude_trust_paths: Vec<str> = []
+    for pane in eligible {
+        let sync_dir = match anchors.get_view(pane.block_id) {
+            .Some(entry) => (entry.repo_root ?? pane.cwd).clone(),
+            .None => pane.cwd.clone(),
+        }
+        if pane.agent == .Claude {
+            if !claude_trust_paths.contains(pane.cwd) { claude_trust_paths.push(pane.cwd.clone()) }
+            if !claude_trust_paths.contains(sync_dir) { claude_trust_paths.push(sync_dir.clone()) }
+        }
+        let safe = is_safe_workspace_to_sync(sync_dir, local_home)
+        if safe && !synced_dirs.contains(sync_dir) {
+            on_progress(HandoffProgress {
+                elapsed_seconds: elapsed_secs(started_ns),
+                step: "Sync files",
+                detail: "Syncing ${last_path_component(sync_dir)} (excluding .env & gitignored)…",
+            })
+            sync_directory_outbound(sync_dir, e.config.ssh_host, e.config.extra_rsync_excludes)?
+            let _ = synced_dirs.insert(sync_dir)
+        } else if !safe {
+            on_progress(HandoffProgress {
+                elapsed_seconds: elapsed_secs(started_ns),
+                step: "Sync files",
+                detail: "Skipping workspace rsync for $sync_dir (home/root guard) — syncing conversation only",
+            })
+        }
+
+        if pane.transcript_path is .Some(transcript) {
+            let exists = (try std.sys.Fs.exists(transcript)).ok() ?? false
+            if exists {
+                on_progress(HandoffProgress {
+                    elapsed_seconds: elapsed_secs(started_ns),
+                    step: "Sync session",
+                    detail: "Uploading ${pane.agent.display_name()} transcript…",
+                })
+                sync_file_outbound(transcript, e.config.ssh_host)?
+                if pane.agent == .Agy {
+                    let suffixes: Vec<str> = ["-wal", "-shm"]
+                    for sfx in suffixes {
+                        let sidecar = "$transcript$sfx"
+                        if ((try std.sys.Fs.exists(sidecar)).ok() ?? false) {
+                            let _ = try sync_file_outbound(sidecar, e.config.ssh_host)
+                        }
+                    }
+                    if pane.agent_session_id is .Some(sid) {
+                        let brain_dir = "$local_home/.gemini/antigravity-cli/brain/$sid"
+                        if ((try std.sys.Fs.exists(brain_dir)).ok() ?? false) {
+                            let _ = try sync_directory_outbound(brain_dir, e.config.ssh_host, [])
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Pre-trust synced project paths in remote ~/.claude.json
+    if !claude_trust_paths.is_empty() {
+        let paths_json = std.json.encode(claude_trust_paths)
+        let trust_script = """
+            python3 - <<'PY'
+            import json, os
+            cfg_path = os.path.expanduser("~/.claude.json")
+            data = {}
+            if os.path.exists(cfg_path):
+                try:
+                    with open(cfg_path) as f:
+                        data = json.load(f)
+                except Exception:
+                    data = {}
+            projects = data.setdefault("projects", {})
+            for p in $paths_json:
+                for candidate in {p, os.path.realpath(p)}:
+                    entry = projects.setdefault(candidate, {})
+                    entry["hasTrustDialogAccepted"] = True
+            with open(cfg_path, "w") as f:
+                json.dump(data, f, indent=2)
+            PY
+            """
+        let trust_args = ssh_control_args()
+        trust_args.push(e.config.ssh_host.clone())
+        trust_args.push(trust_script)
+        let _ = try run_cmd("ssh", trust_args, .None, [], 10.0)
+    }
+
+    // Launch resumed agents inside remote Rex server on boxd-rex.
+    let remote_rex = e.rex.for_host(e.config.rex_host_label)
+    let handed_off: Vec<HandedOffSession> = []
+    let now_str = now_iso8601_utc()
+
+    for pane in eligible {
+        let folder_name = last_path_component(pane.cwd)
+        let remote_label = "corona-$folder_name"
+        on_progress(HandoffProgress {
+            elapsed_seconds: elapsed_secs(started_ns),
+            step: "Resume cloud",
+            detail: "Starting ${pane.agent.display_name()} in Rex on ${e.config.vm_name}…",
+        })
+        let created = remote_rex.create_session(remote_label, pane.cwd)?
+        let cmd = pane.agent.resume_command(pane.agent_session_id, [])
+        let remote_block_id = remote_rex.run_in_session(created.session_id, pane.cwd, pane.agent.display_name(), cmd)?
+
+        if pane.is_mid_turn && !e.config.continuation_prompt.is_empty() {
+            std.time.sleep(std.time.millis(900))
+            let _ = try remote_rex.send_text(created.session_id, remote_block_id, e.config.continuation_prompt, true)
+        }
+
+        let repo_root: Option<str> = match anchors.get_view(pane.block_id) {
+            .Some(meta) => meta.repo_root.clone(),
+            .None => .None,
+        }
+        let git_anchor: Option<GitAnchor> = match anchors.get_view(pane.block_id) {
+            .Some(meta) => meta.anchor.clone(),
+            .None => .None,
+        }
+        handed_off.push(HandedOffSession {
+            agent: pane.agent,
+            local_session_id: pane.session_id.clone(),
+            local_block_id: pane.block_id.clone(),
+            remote_session_id: created.session_id,
+            remote_block_id,
+            cwd: pane.cwd.clone(),
+            repo_root,
+            git_anchor,
+            agent_session_id: pane.agent_session_id.clone(),
+            transcript_path: pane.transcript_path.clone(),
+            was_mid_turn: pane.is_mid_turn,
+            handed_off_at: now_str.clone(),
+        })
+    }
+
+    let state = HandoffState {
+        active: true,
+        vm_name: e.config.vm_name.clone(),
+        rex_host_label: e.config.rex_host_label.clone(),
+        ssh_host: e.config.ssh_host.clone(),
+        handed_off_at: now_str,
+        sessions: handed_off.clone(),
+    }
+    state.save_to(e.state_file)?
+
+    on_progress(HandoffProgress {
+        elapsed_seconds: elapsed_secs(started_ns),
+        step: "Done",
+        detail: "Handed off ${handed_off.len()} session(s) to ${e.config.vm_name}. Safe to sleep.",
+    })
+    HandOverResult {
+        dry_run: false,
+        elapsed_seconds: elapsed_secs(started_ns),
+        handed_off_sessions: handed_off,
+        skipped_reason: .None,
+    }
+}
+
+/// Pulls work & updated transcripts back from `boxd-rex`, resumes locally in Rex,
+/// and hibernates (or pauses) the VM to stop billing.
+pub fn HandoffEngine.pull_back(
+    e: HandoffEngine,
+    dry_run: bool,
+    keep_awake: bool,
+    no_apply: bool,
+    on_progress: HandoffProgress -> (),
+) -> PullBackResult needs { ProcessRunner, std.sys.Clock, std.sys.Fs } fails { ShellError, std.json.Bad } {
+    let started_ns = std.sys.Clock.now()
+
+    let .Some(state) = HandoffState.load_from(e.state_file) else {
+        return PullBackResult {
+            dry_run,
+            elapsed_seconds: elapsed_secs(started_ns),
+            outcomes: [],
+            vm_final_status: "no-active-handoff",
+        }
+    }
+    if !state.active {
+        return PullBackResult {
+            dry_run,
+            elapsed_seconds: elapsed_secs(started_ns),
+            outcomes: [],
+            vm_final_status: "no-active-handoff",
+        }
+    }
+
+    if dry_run {
+        let preview: Vec<PullBackSessionOutcome> = []
+        for s in state.sessions {
+            preview.push(PullBackSessionOutcome { session: s.clone(), git_outcome: .NoRemoteChanges })
+        }
+        return PullBackResult {
+            dry_run: true,
+            elapsed_seconds: elapsed_secs(started_ns),
+            outcomes: preview,
+            vm_final_status: "dry-run",
+        }
+    }
+
+    on_progress(HandoffProgress {
+        elapsed_seconds: elapsed_secs(started_ns),
+        step: "Reconnect",
+        detail: "Checking ${state.vm_name} connectivity…",
+    })
+    let _ = e.boxd.ensure_running(state.vm_name)?
+    e.boxd.wait_for_ssh(state.ssh_host, 20.0)?
+
+    let remote_rex = e.rex.for_host(state.rex_host_label)
+    let stamp = format_branch_stamp()
+    let outcomes: Vec<PullBackSessionOutcome> = []
+
+    for session in state.sessions {
+        // 1. Gracefully stop remote agent so final transcript lines flush to disk.
+        on_progress(HandoffProgress {
+            elapsed_seconds: elapsed_secs(started_ns),
+            step: "Stop remote",
+            detail: "Flushing ${session.agent.display_name()} on ${state.vm_name}…",
+        })
+        let _ = try remote_rex.send_key(session.remote_session_id, session.remote_block_id, "escape")
+        std.time.sleep(std.time.millis(250))
+        if session.agent == .Claude {
+            let _ = try remote_rex.send_text(session.remote_session_id, session.remote_block_id, "/exit", true)
+        } else {
+            let _ = try remote_rex.send_key(session.remote_session_id, session.remote_block_id, "ctrl+c")
+            std.time.sleep(std.time.millis(200))
+            let _ = try remote_rex.send_key(session.remote_session_id, session.remote_block_id, "ctrl+d")
+        }
+        std.time.sleep(std.time.millis(350))
+
+        // 2. Pull code changes safely onto their own git branch.
+        let git_outcome: PullBackGitOutcome = if session.repo_root is .Some(repo_root) && session.git_anchor is .Some(anchor) {
+            on_progress(HandoffProgress {
+                elapsed_seconds: elapsed_secs(started_ns),
+                step: "Sync files",
+                detail: "Capturing cloud edits from ${last_path_component(repo_root)}…",
+            })
+            if commit_remote_changes(state.ssh_host, repo_root, anchor, stamp)? is .Some(remote_branch) {
+                pull_remote_branch(
+                    state.ssh_host,
+                    repo_root,
+                    remote_branch,
+                    anchor,
+                    !no_apply && e.config.auto_apply_when_clean,
+                )?
+            } else {
+                .NoRemoteChanges
+            }
+        } else {
+            .NonGitSynced
+        }
+
+        // 3. Pull updated transcript back.
+        if session.transcript_path is .Some(transcript) {
+            on_progress(HandoffProgress {
+                elapsed_seconds: elapsed_secs(started_ns),
+                step: "Sync session",
+                detail: "Downloading updated ${session.agent.display_name()} transcript…",
+            })
+            let _synced: bool = try {
+                sync_file_inbound(transcript, state.ssh_host)?
+                true
+            } catch {
+                ShellError.NonZeroExit { .. } | ShellError.TimedOut { .. } | ShellError.LaunchFailed { .. } | std.sys.IoError { .. } => false,
+            }
+            if session.agent == .Agy {
+                let suffixes: Vec<str> = ["-wal", "-shm"]
+                for sfx in suffixes {
+                    let _sidecar_ok: bool = try {
+                        sync_file_inbound("$transcript$sfx", state.ssh_host)?
+                        true
+                    } catch {
+                        ShellError.NonZeroExit { .. } | ShellError.TimedOut { .. } | ShellError.LaunchFailed { .. } | std.sys.IoError { .. } => false,
+                    }
+                }
+                if session.agent_session_id is .Some(sid) {
+                    let brain_dir = "${e.home}/.gemini/antigravity-cli/brain/$sid"
+                    let dst = if brain_dir.ends_with("/") { brain_dir } else { "$brain_dir/" }
+                    let _ = try run_cmd(
+                        "rsync",
+                        ["-az", "-e", ssh_command_string(), "${state.ssh_host}:$dst", dst],
+                        .None,
+                        [],
+                        30.0,
+                    )
+                }
+            }
+        }
+
+        // 4. Resume locally in the original Rex pane (or a fresh tab if the old pane closed).
+        on_progress(HandoffProgress {
+            elapsed_seconds: elapsed_secs(started_ns),
+            step: "Resume local",
+            detail: "Resuming ${session.agent.display_name()} in local Rex…",
+        })
+        let resume_cmd = session.agent.resume_command(session.agent_session_id, [])
+        let quoted_parts: Vec<str> = []
+        for part in resume_cmd {
+            quoted_parts.push(shell_quote(part))
+        }
+        let cmd_line = std.text.join(quoted_parts, " ")
+        let sent_ok = try {
+            e.rex.send_text(session.local_session_id, session.local_block_id, cmd_line, true)?
+            true
+        } catch {
+            ShellError.NonZeroExit { .. } | ShellError.TimedOut { .. } | ShellError.LaunchFailed { .. } => false,
+        }
+        if !sent_ok {
+            let _fallback_ok: bool = try {
+                let _ = e.rex.run_in_session(session.local_session_id, session.cwd, session.agent.display_name(), resume_cmd)?
+                true
+            } catch {
+                ShellError.NonZeroExit { .. } | ShellError.TimedOut { .. } | ShellError.LaunchFailed { .. } | std.json.Bad { .. } => false,
+            }
+        }
+
+        // 5. Clean up temporary remote Rex session.
+        let _ = try remote_rex.kill_session(session.remote_session_id)
+        outcomes.push(PullBackSessionOutcome { session: session.clone(), git_outcome })
+    }
+
+    clear_state_at(e.state_file)
+
+    let vm_final_status = if !keep_awake {
+        on_progress(HandoffProgress {
+            elapsed_seconds: elapsed_secs(started_ns),
+            step: "Sleep VM",
+            detail: "Putting ${state.vm_name} into ${e.config.sleep_mode.raw_name()}…",
+        })
+        let sleep_resp = e.boxd.sleep_vm(state.vm_name, e.config.sleep_mode)?
+        sleep_resp.status
+    } else {
+        "running"
+    }
+
+    on_progress(HandoffProgress {
+        elapsed_seconds: elapsed_secs(started_ns),
+        step: "Done",
+        detail: "Back on this Mac. ${state.vm_name} is $vm_final_status.",
+    })
+    PullBackResult {
+        dry_run: false,
+        elapsed_seconds: elapsed_secs(started_ns),
+        outcomes,
+        vm_final_status,
+    }
+}
+
+priv fn format_branch_stamp() -> str needs { std.sys.Clock } {
+    let ts = std.sys.Clock.wall()
+    let dt = try {
+        std.time.local(ts)?
+    } catch {
+        std.sys.IoError { .. } => std.time.utc(ts),
+    }
+    std.time.format_civil(dt, "%Y%m%d-%H%M%S")
+}

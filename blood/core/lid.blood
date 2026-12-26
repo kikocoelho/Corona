@@ -1,0 +1,187 @@
+/// Native macOS lid angle sensor (`IOHIDManager`), external display detector (`CoreGraphics`),
+/// and pure hysteresis + debounce trigger state machine.
+namespace corona.core
+
+pub const LID_VENDOR_ID: u64 = 0x05AC
+pub const LID_PRODUCT_ID: u64 = 0x8104
+pub const LID_USAGE_PAGE: u64 = 0x0020
+pub const LID_USAGE: u64 = 0x008A
+
+/// Narrow C/Objective-C ABI for macOS IOKit HID & CoreGraphics hardware queries.
+pub shareable extern service MacHardwareSys {
+    @target(os = "macos")
+    fn hid_open() -> u64 = "corona_hid_open"
+
+    @target(os = "macos")
+    fn hid_close(handle: u64) = "corona_hid_close"
+
+    @target(os = "macos")
+    fn hid_read_angle(handle: u64, mut out_angle: f64) -> u8 = "corona_hid_read_angle"
+
+    @target(os = "macos")
+    fn display_has_external() -> u8 = "corona_display_has_external"
+
+    @target(os = "macos")
+    fn os_getuid() -> u32 = "corona_os_getuid"
+
+    @target(os = "macos")
+    fn workspace_open_file(path: [u8]) -> u8 = "corona_workspace_open_file"
+
+    @target(os = "macos")
+    fn is_running_from_applications() -> u8 = "corona_is_running_from_applications"
+
+    @target(os = "macos")
+    fn defaults_get_bool(key: [u8]) -> u8 = "corona_defaults_get_bool"
+
+    @target(os = "macos")
+    fn defaults_set_bool(key: [u8], value: u8) = "corona_defaults_set_bool"
+}
+
+/// Capability-gated hardware service so tests can provide deterministic sensors.
+pub shareable service Hardware default Hardware.Live {
+    fn open_sensor() -> u64
+    fn close_sensor(handle: u64)
+    fn read_angle(handle: u64) -> Option<f64>
+    fn has_external_display() -> bool
+}
+
+pub layer Hardware.Live: Hardware needs { MacHardwareSys } {
+    fn open_sensor() -> u64 {
+        if std.os.target() is .MacOs {
+            MacHardwareSys.hid_open()
+        } else {
+            0
+        }
+    }
+
+    fn close_sensor(handle: u64) {
+        if std.os.target() is .MacOs && handle != 0 {
+            MacHardwareSys.hid_close(handle)
+        }
+    }
+
+    fn read_angle(handle: u64) -> Option<f64> {
+        if !(std.os.target() is .MacOs) || handle == 0 {
+            return .None
+        }
+        let angle: f64 = 0.0
+        let ok = MacHardwareSys.hid_read_angle(handle, mut angle)
+        if ok != 0u8 { .Some(angle) } else { .None }
+    }
+
+    fn has_external_display() -> bool {
+        if std.os.target() is .MacOs {
+            MacHardwareSys.display_has_external() != 0u8
+        } else {
+            false
+        }
+    }
+}
+
+/// Stateful handle wrapping an open lid angle sensor.
+pub struct LidAngleSensor {
+    pub handle: u64 = 0,
+}
+
+pub fn LidAngleSensor.new() -> LidAngleSensor {
+    LidAngleSensor { handle: 0 }
+}
+
+pub fn LidAngleSensor.open(mut s: LidAngleSensor) -> bool needs { Hardware } {
+    if s.handle != 0 {
+        return true
+    }
+    s.handle = Hardware.open_sensor()
+    s.handle != 0
+}
+
+pub fn LidAngleSensor.close(mut s: LidAngleSensor) needs { Hardware } {
+    if s.handle != 0 {
+        Hardware.close_sensor(s.handle)
+        s.handle = 0
+    }
+}
+
+pub fn LidAngleSensor.read_angle(mut s: LidAngleSensor) -> Option<f64> needs { Hardware } {
+    if s.handle == 0 && !s.open() {
+        return .None
+    }
+    Hardware.read_angle(s.handle)
+}
+
+pub fn has_external_display() -> bool needs { Hardware } {
+    Hardware.has_external_display()
+}
+
+/// Action emitted by `LidTriggerStateMachine.update`.
+@derive(Copy, Eq, Show)
+pub enum LidTriggerAction {
+    None,
+    TriggerHandOver,
+    TriggerPullBack,
+}
+
+/// Pure, testable hysteresis + debounce state machine for lid-triggered handoff.
+@derive(Copy, Eq, Show)
+pub struct LidTriggerStateMachine {
+    pub close_threshold: f64 = 45.0,
+    pub open_threshold: f64 = 60.0,
+    pub debounce_seconds: f64 = 0.3,
+    pub ignore_with_external_display: bool = true,
+    pub is_handed_off: bool = false,
+    pub below_threshold_since_secs: Option<f64> = .None,
+}
+
+pub fn LidTriggerStateMachine.set_handed_off(mut m: LidTriggerStateMachine, value: bool) {
+    m.is_handed_off = value
+    m.below_threshold_since_secs = .None
+}
+
+pub fn LidTriggerStateMachine.update(
+    mut m: LidTriggerStateMachine,
+    angle: f64,
+    now_secs: f64,
+    has_external: bool,
+    auto_handoff_enabled: bool,
+) -> LidTriggerAction {
+    if !auto_handoff_enabled {
+        m.below_threshold_since_secs = .None
+        return .None
+    }
+
+    if !m.is_handed_off {
+        if m.ignore_with_external_display && has_external {
+            m.below_threshold_since_secs = .None
+            return .None
+        }
+        if angle < m.close_threshold {
+            match m.below_threshold_since_secs {
+                .Some(since) => {
+                    if now_secs - since >= m.debounce_seconds {
+                        m.below_threshold_since_secs = .None
+                        m.is_handed_off = true
+                        return .TriggerHandOver
+                    }
+                },
+                .None => {
+                    m.below_threshold_since_secs = .Some(now_secs)
+                    if m.debounce_seconds <= 0.0 {
+                        m.below_threshold_since_secs = .None
+                        m.is_handed_off = true
+                        return .TriggerHandOver
+                    }
+                },
+            }
+        } else {
+            m.below_threshold_since_secs = .None
+        }
+        .None
+    } else {
+        m.below_threshold_since_secs = .None
+        if angle > m.open_threshold {
+            m.is_handed_off = false
+            return .TriggerPullBack
+        }
+        .None
+    }
+}

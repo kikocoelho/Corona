@@ -1,0 +1,412 @@
+/// Menu-bar application controller & native AppKit bridge written in Blood.
+namespace corona.app
+
+pub shareable extern service MacMenuBarSys {
+    @target(os = "macos")
+    fn init() -> u8 = "corona_menubar_init"
+
+    @target(os = "macos")
+    fn update_state(json: [u8]) = "corona_menubar_update_state"
+
+    @target(os = "macos")
+    fn poll_event(mut out_flag: u8) -> i32 = "corona_menubar_poll_event"
+
+    @target(os = "macos")
+    fn run_loop() = "corona_menubar_run_loop"
+
+    @target(os = "macos")
+    fn stop_loop() = "corona_menubar_stop_loop"
+}
+
+@derive(Copy, Eq, Show)
+pub enum CoronaAppPhase {
+    Local,
+    HandingOver,
+    InCloud,
+    PullingBack,
+    Error,
+}
+
+pub fn CoronaAppPhase.label(p: CoronaAppPhase) -> str {
+    match p {
+        .Local => "Local",
+        .HandingOver => "Handing over…",
+        .InCloud => "Running in cloud",
+        .PullingBack => "Bringing back…",
+        .Error => "Attention needed",
+    }
+}
+
+@derive(std.Json, Eq, Show)
+pub struct TimelineEntry {
+    pub step: str,
+    pub detail: str,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct UiLocalAgent {
+    @std.Json(rename_all: "camelCase") pub agent_name: str,
+    pub session_label: str,
+    pub folder: str,
+    pub is_mid_turn: bool,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct UiCloudSession {
+    @std.Json(rename_all: "camelCase") pub agent_name: str,
+    pub folder: str,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct UiSnapshot {
+    @std.Json(rename_all: "camelCase") pub phase: str,
+    pub vm_name: str,
+    pub vm_status: str,
+    pub vm_size: str,
+    pub lid_angle: Option<f64> = .None,
+    pub close_angle_threshold: f64,
+    pub auto_handoff_enabled: bool,
+    pub only_hand_off_busy_agents: bool,
+    pub launch_at_login_enabled: bool,
+    pub has_external_display: bool,
+    pub ignore_with_external_display: bool,
+    pub sleep_mode: str,
+    pub last_error: Option<str> = .None,
+    pub local_agents: Vec<UiLocalAgent>,
+    pub cloud_sessions: Vec<UiCloudSession>,
+    pub timeline: Vec<TimelineEntry>,
+}
+
+pub struct CoronaController {
+    pub config: corona.core.CoronaConfig,
+    pub phase: CoronaAppPhase,
+    pub lid_angle: Option<f64> = .None,
+    pub sensor_available: bool = false,
+    pub has_external_display: bool = false,
+    pub auto_handoff_enabled: bool = true,
+    pub only_hand_off_busy_agents: bool = true,
+    pub launch_at_login_enabled: bool = false,
+    pub vm_status: str = "checking…",
+    pub vm_size: str = "",
+    pub local_agents: Vec<corona.core.LocalAgentSummary> = [],
+    pub active_handoff: Option<corona.core.HandoffState> = .None,
+    pub timeline: Vec<TimelineEntry> = [],
+    pub last_error: Option<str> = .None,
+    pub sensor: corona.core.LidAngleSensor,
+    pub trigger_machine: corona.core.LidTriggerStateMachine,
+    pub is_transitioning: bool = false,
+    pub home: str,
+    pub config_file: str,
+    pub state_file: str,
+    pub launch_plist: str,
+}
+
+pub fn CoronaController.new(
+    config: corona.core.CoronaConfig,
+    home: str,
+    config_file: str,
+    state_file: str,
+    launch_plist: str,
+    launch_enabled: bool,
+) -> CoronaController needs { std.sys.Fs } {
+    let existing = corona.core.HandoffState.load_from(state_file)
+    let already_in_cloud = match existing {
+        .Some(st) => st.active,
+        .None => false,
+    }
+    let trigger = corona.core.LidTriggerStateMachine {
+        close_threshold: config.close_angle_threshold,
+        open_threshold: config.open_angle_threshold,
+        debounce_seconds: config.debounce_ms.to_f64() / 1000.0,
+        ignore_with_external_display: config.ignore_with_external_display,
+        is_handed_off: already_in_cloud,
+    }
+    let busy_only = config.only_hand_off_busy_agents
+    CoronaController {
+        config: config.clone(),
+        phase: if already_in_cloud { .InCloud } else { .Local },
+        only_hand_off_busy_agents: busy_only,
+        launch_at_login_enabled: launch_enabled,
+        active_handoff: existing,
+        sensor: corona.core.LidAngleSensor.new(),
+        trigger_machine: trigger,
+        home: home.clone(),
+        config_file: config_file.clone(),
+        state_file: state_file.clone(),
+        launch_plist: launch_plist.clone(),
+    }
+}
+
+pub fn CoronaController.append_timeline(mut c: CoronaController, step: str, detail: str) {
+    let next: Vec<TimelineEntry> = [TimelineEntry { step: step.clone(), detail: detail.clone() }]
+    let limit = if c.timeline.len() > 19 { 19 } else { c.timeline.len() }
+    for i in 0..limit {
+        next.push(c.timeline[i].clone())
+    }
+    c.timeline = next
+}
+
+pub fn CoronaController.to_ui_snapshot(c: CoronaController) -> UiSnapshot {
+    let ui_agents: Vec<UiLocalAgent> = []
+    for a in c.local_agents {
+        ui_agents.push(UiLocalAgent {
+            agent_name: a.agent.display_name(),
+            session_label: a.session_label.clone(),
+            folder: corona.core.last_path_component(a.cwd),
+            is_mid_turn: a.is_mid_turn,
+        })
+    }
+    let ui_cloud: Vec<UiCloudSession> = []
+    if c.active_handoff is .Some(h) && h.active {
+        for s in h.sessions {
+            ui_cloud.push(UiCloudSession {
+                agent_name: s.agent.display_name(),
+                folder: corona.core.last_path_component(s.cwd),
+            })
+        }
+    }
+    UiSnapshot {
+        phase: c.phase.label(),
+        vm_name: c.config.vm_name.clone(),
+        vm_status: c.vm_status.clone(),
+        vm_size: c.vm_size.clone(),
+        lid_angle: c.lid_angle,
+        close_angle_threshold: c.config.close_angle_threshold,
+        auto_handoff_enabled: c.auto_handoff_enabled,
+        only_hand_off_busy_agents: c.only_hand_off_busy_agents,
+        launch_at_login_enabled: c.launch_at_login_enabled,
+        has_external_display: c.has_external_display,
+        ignore_with_external_display: c.config.ignore_with_external_display,
+        sleep_mode: c.config.sleep_mode.raw_name(),
+        last_error: c.last_error.clone(),
+        local_agents: ui_agents,
+        cloud_sessions: ui_cloud,
+        timeline: c.timeline.clone(),
+    }
+}
+
+pub fn CoronaController.push_ui(c: CoronaController) needs { MacMenuBarSys } {
+    if std.os.target() is .MacOs {
+        let json = std.json.encode(c.to_ui_snapshot())
+        MacMenuBarSys.update_state(json)
+    }
+}
+
+priv fn make_engine(c: CoronaController) -> corona.core.HandoffEngine needs { std.sys.Fs } {
+    let rex_bin = c.config.resolved_rex_binary_with_home(c.home)
+    let boxd_bin = c.config.resolved_boxd_binary_with_home(c.home)
+    corona.core.HandoffEngine {
+        config: c.config.clone(),
+        rex: corona.core.RexClient.new(rex_bin, .None),
+        boxd: corona.core.BoxdClient.new(boxd_bin),
+        state_file: c.state_file.clone(),
+        home: c.home.clone(),
+    }
+}
+
+pub fn CoronaController.refresh_status(mut c: CoronaController) needs { corona.core.Hardware, corona.core.ProcessRunner, std.sys.Fs, std.tasks.Tasks } {
+    let engine = make_engine(c)
+    let snap = engine.status(false)
+    c.vm_status = snap.vm_status
+    c.vm_size = snap.vm_size ?? ""
+    c.local_agents = snap.local_agents
+    c.active_handoff = snap.active_handoff
+    if !c.is_transitioning {
+        let is_cloud = match c.active_handoff {
+            .Some(st) => st.active,
+            .None => false,
+        }
+        if is_cloud {
+            c.phase = .InCloud
+            c.trigger_machine.set_handed_off(true)
+        } else if c.phase == .InCloud {
+            c.phase = .Local
+            c.trigger_machine.set_handed_off(false)
+        }
+    }
+}
+
+pub fn CoronaController.perform_hand_over(
+    mut c: CoronaController,
+    automatic: bool,
+) needs { MacMenuBarSys, corona.core.ProcessRunner, std.sys.Clock, std.sys.Fs } {
+    if c.is_transitioning {
+        return
+    }
+    c.is_transitioning = true
+    c.last_error = .None
+    c.phase = .HandingOver
+    c.push_ui()
+
+    let engine = make_engine(c)
+    let only_busy = automatic && c.only_hand_off_busy_agents
+    let entries: Vec<TimelineEntry> = []
+    let outcome: Result<corona.core.HandOverResult, str> = try {
+        let res = engine.hand_over(false, .None, only_busy) { progress =>
+            entries.push(TimelineEntry { step: progress.step.clone(), detail: progress.detail.clone() })
+        }?
+        Result.Ok(res)
+    } catch {
+        corona.core.ShellError.NonZeroExit { command, code, stderr } =>
+            Result.Err(corona.core.ShellError.NonZeroExit { command, code, stderr }.description()),
+        corona.core.ShellError.TimedOut { command, timeout_seconds } =>
+            Result.Err(corona.core.ShellError.TimedOut { command, timeout_seconds }.description()),
+        corona.core.ShellError.LaunchFailed { command, message } =>
+            Result.Err(corona.core.ShellError.LaunchFailed { command, message }.description()),
+        std.json.Bad { at, field, expected, found } =>
+            Result.Err(std.json.Bad { at, field, expected, found }.format()),
+        std.sys.IoError { kind, path } => Result.Err("$kind ($path)"),
+    }
+    for entry in entries {
+        c.append_timeline(entry.step, entry.detail)
+    }
+    match outcome {
+        .Ok(res) => {
+            if res.skipped_reason is .Some(skipped) {
+                c.append_timeline("Skipped", skipped)
+                let still_cloud = match corona.core.HandoffState.load_from(c.state_file) {
+                    .Some(st) => st.active,
+                    .None => false,
+                }
+                c.phase = if still_cloud { .InCloud } else { .Local }
+                c.trigger_machine.set_handed_off(still_cloud)
+            } else {
+                c.phase = .InCloud
+                c.trigger_machine.set_handed_off(true)
+                c.active_handoff = corona.core.HandoffState.load_from(c.state_file)
+                c.vm_status = "running"
+            }
+        },
+        .Err(msg) => {
+            c.last_error = .Some(msg.clone())
+            c.phase = .Error
+            c.trigger_machine.set_handed_off(false)
+            c.append_timeline("Error", msg)
+        },
+    }
+    c.is_transitioning = false
+    c.push_ui()
+}
+
+pub fn CoronaController.perform_pull_back(
+    mut c: CoronaController,
+    keep_awake: bool,
+) needs { MacMenuBarSys, corona.core.Hardware, corona.core.ProcessRunner, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+    if c.is_transitioning {
+        return
+    }
+    c.is_transitioning = true
+    c.last_error = .None
+    c.phase = .PullingBack
+    c.push_ui()
+
+    let engine = make_engine(c)
+    let entries: Vec<TimelineEntry> = []
+    let outcome: Result<corona.core.PullBackResult, str> = try {
+        let res = engine.pull_back(false, keep_awake, false) { progress =>
+            entries.push(TimelineEntry { step: progress.step.clone(), detail: progress.detail.clone() })
+        }?
+        Result.Ok(res)
+    } catch {
+        corona.core.ShellError.NonZeroExit { command, code, stderr } =>
+            Result.Err(corona.core.ShellError.NonZeroExit { command, code, stderr }.description()),
+        corona.core.ShellError.TimedOut { command, timeout_seconds } =>
+            Result.Err(corona.core.ShellError.TimedOut { command, timeout_seconds }.description()),
+        corona.core.ShellError.LaunchFailed { command, message } =>
+            Result.Err(corona.core.ShellError.LaunchFailed { command, message }.description()),
+        std.json.Bad { at, field, expected, found } =>
+            Result.Err(std.json.Bad { at, field, expected, found }.format()),
+    }
+    for entry in entries {
+        c.append_timeline(entry.step, entry.detail)
+    }
+    match outcome {
+        .Ok(res) => {
+            for item in res.outcomes {
+                if item.git_outcome is .KeptOnBranch { branch, reason } {
+                    c.append_timeline("Branch saved", "${corona.core.last_path_component(item.session.cwd)}: $branch ($reason)")
+                }
+            }
+            c.active_handoff = .None
+            c.vm_status = res.vm_final_status
+            c.phase = .Local
+            c.trigger_machine.set_handed_off(false)
+            c.is_transitioning = false
+            c.refresh_status()
+        },
+        .Err(msg) => {
+            c.last_error = .Some(msg.clone())
+            c.phase = .Error
+            c.append_timeline("Error", msg)
+            c.is_transitioning = false
+        },
+    }
+    c.push_ui()
+}
+
+pub fn CoronaController.poll_sensor_tick(
+    mut c: CoronaController,
+) needs { MacMenuBarSys, corona.core.Hardware, corona.core.ProcessRunner, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+    if !c.sensor_available {
+        return
+    }
+    let .Some(angle) = c.sensor.read_angle() else { return }
+    let prev_rounded = match c.lid_angle {
+        .Some(a) => (a + 0.5).to_i64(),
+        .None => -1i64,
+    }
+    let cur_rounded = (angle + 0.5).to_i64()
+    c.lid_angle = .Some(angle)
+    let ext = corona.core.has_external_display()
+    let ext_changed = ext != c.has_external_display
+    c.has_external_display = ext
+
+    if prev_rounded != cur_rounded || ext_changed {
+        c.push_ui()
+    }
+
+    if c.is_transitioning {
+        return
+    }
+
+    let now_secs = std.sys.Clock.now().to_f64() / 1_000_000_000.0
+    let action = c.trigger_machine.update(angle, now_secs, ext, c.auto_handoff_enabled)
+    match action {
+        .None => (),
+        .TriggerHandOver => {
+            c.append_timeline(
+                "Lid closing",
+                "Angle ${corona.core.format_f64_int(angle)}° < ${corona.core.format_f64_int(c.config.close_angle_threshold)}° — starting handoff",
+            )
+            c.perform_hand_over(true)
+        },
+        .TriggerPullBack => {
+            c.append_timeline(
+                "Lid opened",
+                "Angle ${corona.core.format_f64_int(angle)}° > ${corona.core.format_f64_int(c.config.open_angle_threshold)}° — bringing work back",
+            )
+            c.perform_pull_back(false)
+        },
+    }
+}
+
+pub fn CoronaController.reload_config(mut c: CoronaController) needs { MacMenuBarSys, std.sys.Fs } {
+    let text = try {
+        std.sys.Fs.read_text(c.config_file)?
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => return,
+    }
+    let cfg = try {
+        std.json.decode<corona.core.CoronaConfig>(text)?
+    } catch {
+        std.json.Bad { .. } => return,
+    }
+    c.config = cfg
+    c.only_hand_off_busy_agents = c.config.only_hand_off_busy_agents
+    c.trigger_machine.close_threshold = c.config.close_angle_threshold
+    c.trigger_machine.open_threshold = c.config.open_angle_threshold
+    c.trigger_machine.debounce_seconds = c.config.debounce_ms.to_f64() / 1000.0
+    c.trigger_machine.ignore_with_external_display = c.config.ignore_with_external_display
+    c.append_timeline("Config", "Reloaded ~/.config/corona/config.json")
+    c.push_ui()
+}

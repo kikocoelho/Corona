@@ -1,0 +1,18 @@
+Package {
+    name: "corona"
+    version: "0.1.1"
+    src: "blood"
+    entry: "corona.cli.main"
+    deps: []
+    ffi: Ffi {
+        symbols: ["corona_*"]
+        common: Link {
+            include_dirs: ["blood/macos"]
+        }
+        macos: Link {
+            c_sources: ["blood/macos/corona_macos.m", "blood/macos/corona_menubar.m"]
+            c_flags: ["-std=c17", "-fobjc-arc", "-Wall", "-Wextra", "-Wno-unused-parameter"]
+            frameworks: ["IOKit", "CoreGraphics", "AppKit", "Foundation"]
+        }
+    }
+}

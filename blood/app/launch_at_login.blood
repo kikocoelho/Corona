@@ -1,0 +1,86 @@
+/// Manages the macOS LaunchAgent (`~/Library/LaunchAgents/dev.kikocoelho.corona.plist`)
+/// so Corona starts on boot/login and stays in the menu bar.
+namespace corona.app
+
+pub const LAUNCH_AGENT_LABEL: str = "dev.kikocoelho.corona"
+priv const FIRST_INSTALL_KEY: str = "corona.didAutoEnableLaunchAtLogin"
+
+pub fn plist_path() -> str needs { std.sys.Env } {
+    std.path.join(corona.core.home_dir(), "Library/LaunchAgents/$LAUNCH_AGENT_LABEL.plist")
+}
+
+pub fn is_launch_at_login_enabled() -> bool needs { std.sys.Env, std.sys.Fs } {
+    (try std.sys.Fs.exists(plist_path())).ok() ?? false
+}
+
+priv fn resolved_app_executable() -> str needs { std.sys.Fs, std.sys.Process } {
+    let installed = "/Applications/Corona.app/Contents/MacOS/CoronaApp"
+    if corona.core.is_executable_file(installed) {
+        return installed
+    }
+    (try std.sys.Process.self_path()).ok() ?? installed
+}
+
+pub fn render_launch_agent_plist(executable: str) -> str {
+    """
+    <?xml version="1.0" encoding="UTF-8"?>
+    <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+    <plist version="1.0">
+    <dict>
+        <key>Label</key>
+        <string>$LAUNCH_AGENT_LABEL</string>
+        <key>ProgramArguments</key>
+        <array>
+            <string>$executable</string>
+        </array>
+        <key>RunAtLoad</key>
+        <true/>
+        <key>KeepAlive</key>
+        <dict>
+            <key>SuccessfulExit</key>
+            <false/>
+        </dict>
+        <key>ProcessType</key>
+        <string>Interactive</string>
+        <key>LimitLoadToSessionType</key>
+        <string>Aqua</string>
+    </dict>
+    </plist>
+    """
+}
+
+pub fn enable_launch_at_login() needs { corona.core.MacHardwareSys, corona.core.ProcessRunner, std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let path = plist_path()
+    if (try std.path.parent(path)).ok() is .Some(dir) && !dir.is_empty() {
+        std.sys.Fs.make_dir_all(dir)?
+    }
+    let exec_path = resolved_app_executable()
+    let xml = render_launch_agent_plist(exec_path)
+    std.sys.write_text(path, "$xml\n")?
+
+    let uid = if std.os.target() is .MacOs { corona.core.MacHardwareSys.os_getuid() } else { 0u32 }
+    let _ = try corona.core.run_cmd("/bin/launchctl", ["bootstrap", "gui/$uid", path], .None, [], 10.0)
+}
+
+pub fn disable_launch_at_login() needs { corona.core.MacHardwareSys, corona.core.ProcessRunner, std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let path = plist_path()
+    let uid = if std.os.target() is .MacOs { corona.core.MacHardwareSys.os_getuid() } else { 0u32 }
+    let _ = try corona.core.run_cmd("/bin/launchctl", ["bootout", "gui/$uid/$LAUNCH_AGENT_LABEL"], .None, [], 10.0)
+    if ((try std.sys.Fs.exists(path)).ok() ?? false) {
+        std.sys.Fs.remove(path)?
+    }
+}
+
+pub fn enable_on_first_install_if_needed() needs { corona.core.MacHardwareSys, corona.core.ProcessRunner, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if !(std.os.target() is .MacOs) {
+        return
+    }
+    if corona.core.MacHardwareSys.defaults_get_bool(FIRST_INSTALL_KEY) != 0u8 {
+        return
+    }
+    if corona.core.MacHardwareSys.is_running_from_applications() == 0u8 {
+        return
+    }
+    let _ = try enable_launch_at_login()
+    corona.core.MacHardwareSys.defaults_set_bool(FIRST_INSTALL_KEY, 1u8)
+}

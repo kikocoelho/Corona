@@ -1,0 +1,105 @@
+/// Boxd CLI client (`boxd machine get/wake/resume/start/hibernate/pause/exec` + SSH readiness).
+namespace corona.core
+
+@derive(std.Json, Eq, Show)
+pub struct BoxdMachineInfo {
+    pub name: str,
+    pub id: Option<str> = .None,
+    pub status: str,
+    pub size: Option<str> = .None,
+    pub url: Option<str> = .None,
+    pub ssh: Option<str> = .None,
+    @std.Json(rename: "auto_suspend") pub auto_suspend: Option<str> = .None,
+    @std.Json(rename: "auto_hibernate") pub auto_hibernate: Option<str> = .None,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct BoxdStateResponse {
+    pub name: str,
+    pub status: str,
+}
+
+pub struct BoxdClient {
+    pub binary: str,
+}
+
+pub fn BoxdClient.new(binary: str) -> BoxdClient {
+    BoxdClient { binary: binary.clone() }
+}
+
+pub fn BoxdClient.get_machine(c: BoxdClient, name: str) -> BoxdMachineInfo needs { ProcessRunner } fails { ShellError, std.json.Bad } {
+    let out = run_checked(c.binary, ["machine", "get", name.clone(), "--json"], .None, [], 15.0)?
+    std.json.decode<BoxdMachineInfo>(out)?
+}
+
+pub fn BoxdClient.wake(c: BoxdClient, name: str) -> BoxdStateResponse needs { ProcessRunner } fails { ShellError, std.json.Bad } {
+    let out = run_checked(c.binary, ["machine", "wake", name.clone(), "--json"], .None, [], 30.0)?
+    std.json.decode<BoxdStateResponse>(out)?
+}
+
+pub fn BoxdClient.resume(c: BoxdClient, name: str) -> BoxdStateResponse needs { ProcessRunner } fails { ShellError, std.json.Bad } {
+    let out = run_checked(c.binary, ["machine", "resume", name.clone(), "--json"], .None, [], 15.0)?
+    std.json.decode<BoxdStateResponse>(out)?
+}
+
+pub fn BoxdClient.start(c: BoxdClient, name: str) -> BoxdStateResponse needs { ProcessRunner } fails { ShellError, std.json.Bad } {
+    let out = run_checked(c.binary, ["machine", "start", name.clone(), "--json"], .None, [], 30.0)?
+    std.json.decode<BoxdStateResponse>(out)?
+}
+
+/// Ensures the VM is in `running` state regardless of whether it was hibernated, standby, or stopped.
+pub fn BoxdClient.ensure_running(c: BoxdClient, name: str) -> str needs { ProcessRunner } fails { ShellError, std.json.Bad } {
+    let info = c.get_machine(name)?
+    if info.status == "running" {
+        "running"
+    } else if info.status == "hibernated" || info.status == "hibernating" {
+        let _ = c.wake(name)?
+        "woke"
+    } else if info.status == "standby" || info.status == "suspended" {
+        let _ = c.resume(name)?
+        "resumed"
+    } else if info.status == "stopped" {
+        let _ = c.start(name)?
+        "started"
+    } else {
+        info.status
+    }
+}
+
+pub fn BoxdClient.sleep_vm(c: BoxdClient, name: str, mode: CloudSleepMode) -> BoxdStateResponse needs { ProcessRunner } fails { ShellError, std.json.Bad } {
+    let verb = mode.raw_name()
+    let out = run_checked(c.binary, ["machine", verb, name.clone(), "--json"], .None, [], 30.0)?
+    std.json.decode<BoxdStateResponse>(out)?
+}
+
+pub fn BoxdClient.exec_cmd(c: BoxdClient, name: str, command: str, timeout_seconds: f64) -> CommandResult needs { ProcessRunner } fails { ShellError } {
+    run_cmd(c.binary, ["machine", "exec", name.clone(), "--", command.clone()], .None, [], timeout_seconds)?
+}
+
+/// Polls SSH until `ssh_host` answers a trivial command or `timeout_seconds` elapses.
+/// Opens the shared ControlMaster socket so all subsequent ssh/rsync/git calls are instant.
+pub fn BoxdClient.wait_for_ssh(c: BoxdClient, ssh_host: str, timeout_seconds: f64) needs { ProcessRunner, std.sys.Clock } fails { ShellError } {
+    let _ = c
+    let start_ns = std.sys.Clock.now()
+    let budget_ns = (timeout_seconds * 1_000_000_000.0).to_u64()
+    let last_error: str = ""
+    loop {
+        let args = ssh_control_args()
+        args.push(ssh_host.clone())
+        args.push("true")
+        let result = run_cmd("ssh", args, .None, [], 8.0)?
+        if result.succeeded() {
+            return
+        }
+        last_error = result.stderr.trim()
+        let elapsed = std.sys.Clock.now() - start_ns
+        if elapsed >= budget_ns {
+            fail .TimedOut {
+                command: "ssh $ssh_host readiness ($last_error)",
+                timeout_seconds,
+            }
+        }
+        std.time.sleep(std.time.millis(350))
+        continue
+    }
+}

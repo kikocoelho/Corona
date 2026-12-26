@@ -1,0 +1,217 @@
+/// Subprocess execution service built on Blood's `std.sys.Process`.
+///
+/// Blood's `std.sys.Process` drains stdout and stderr concurrently over kqueue/poll,
+/// detects child exit without hanging on background grandchildren holding open pipes,
+/// and kills timed-out process groups with `SIGKILL` — eliminating the pipe-deadlock
+/// and stubborn-SIGTERM pitfalls Swift's `Foundation.Process` requires manual workarounds for.
+namespace corona.core
+
+@derive(Eq, Show)
+pub struct CommandResult {
+    pub exit_code: i32,
+    pub stdout: str,
+    pub stderr: str,
+}
+
+pub fn CommandResult.succeeded(r: CommandResult) -> bool {
+    r.exit_code == 0
+}
+
+@derive(Eq, Show)
+pub enum ShellError {
+    NonZeroExit { command: str, code: i32, stderr: str },
+    TimedOut { command: str, timeout_seconds: f64 },
+    LaunchFailed { command: str, message: str },
+}
+
+pub fn ShellError.description(e: ShellError) -> str {
+    match e {
+        .NonZeroExit { command, code, stderr } => {
+            let tail = stderr.trim()
+            if tail.is_empty() {
+                "Command failed ($code): $command"
+            } else {
+                "Command failed ($code): $command — $tail"
+            }
+        },
+        .TimedOut { command, timeout_seconds } => {
+            let secs = timeout_seconds.to_u64()
+            "Command timed out after ${secs}s: $command"
+        },
+        .LaunchFailed { command, message } => {
+            "Failed to launch $command: $message"
+        },
+    }
+}
+
+@derive(Eq, Show)
+pub struct EnvPair {
+    pub key: str,
+    pub value: str,
+}
+
+/// Capability-gated process runner service. Tests can provide a deterministic mock layer.
+pub shareable service ProcessRunner {
+    fn run(
+        executable: str,
+        arguments: Vec<str>,
+        cwd: Option<str>,
+        env_overrides: Vec<EnvPair>,
+        timeout_seconds: f64,
+    ) -> CommandResult fails { ShellError }
+}
+
+pub fn run_cmd(
+    executable: str,
+    arguments: Vec<str>,
+    cwd: Option<str>,
+    env_overrides: Vec<EnvPair>,
+    timeout_seconds: f64,
+) -> CommandResult needs { ProcessRunner } fails { ShellError } {
+    ProcessRunner.run(executable, arguments, cwd, env_overrides, timeout_seconds)?
+}
+
+pub fn run_checked(
+    executable: str,
+    arguments: Vec<str>,
+    cwd: Option<str>,
+    env_overrides: Vec<EnvPair>,
+    timeout_seconds: f64,
+) -> str needs { ProcessRunner } fails { ShellError } {
+    let result = ProcessRunner.run(executable, arguments, cwd, env_overrides, timeout_seconds)?
+    if !result.succeeded() {
+        let label = format_command_label(executable, arguments)
+        fail .NonZeroExit { command: label, code: result.exit_code, stderr: result.stderr }
+    }
+    result.stdout
+}
+
+pub fn format_command_label(executable: str, arguments: Vec<str>) -> str {
+    let parts: Vec<str> = [executable.clone()]
+    for a in arguments {
+        parts.push(a.clone())
+    }
+    std.text.join(parts, " ")
+}
+
+/// Snapshots the host environment once with Corona's extra binary search paths prepended to `PATH`.
+pub fn capture_base_env() -> Vec<EnvPair> needs { std.sys.Env } {
+    let home = home_dir()
+    let extra_paths: Vec<str> = [
+        "$home/.local/bin",
+        "/opt/homebrew/bin",
+        "/usr/local/bin",
+        "/usr/bin",
+        "/bin",
+        "/usr/sbin",
+        "/sbin",
+        "/Applications/Rex.app/Contents/Helpers/Rex Server.rex/Contents/MacOS",
+    ]
+
+    let existing_path = std.sys.Env.var("PATH") ?? ""
+    let merged: Vec<str> = []
+    for p in extra_paths {
+        if !p.is_empty() && !merged.contains(p) {
+            merged.push(p.clone())
+        }
+    }
+    for seg in existing_path.split(":") {
+        if !seg.is_empty() && !merged.contains(seg) {
+            merged.push(seg.clone())
+        }
+    }
+    let path_value = std.text.join(merged, ":")
+
+    let pairs: Vec<EnvPair> = []
+    let raw_vars = std.sys.Env.vars_bytes()
+    for entry in raw_vars {
+        let k = std.text.from_utf8_lossy(entry.key)
+        let v = std.text.from_utf8_lossy(entry.value)
+        if !k.is_empty() && k != "PATH" {
+            pairs.push(EnvPair { key: k, value: v })
+        }
+    }
+    pairs.push(EnvPair { key: "PATH", value: path_value })
+    pairs
+}
+
+priv fn merge_env_entries(base: Vec<EnvPair>, overrides: Vec<EnvPair>) -> Vec<str> {
+    let override_keys: Vec<str> = []
+    for ov in overrides {
+        if !override_keys.contains(ov.key) {
+            override_keys.push(ov.key.clone())
+        }
+    }
+    let entries: Vec<str> = []
+    for p in base {
+        if !override_keys.contains(p.key) {
+            entries.push("${p.key}=${p.value}")
+        }
+    }
+    for ov in overrides {
+        entries.push("${ov.key}=${ov.value}")
+    }
+    entries
+}
+
+priv fn exit_to_code(exit: std.sys.Exit) -> i32 {
+    match exit {
+        .Code { code } => code.to_i32(),
+        .Signal { number } => 128i32 + number.to_i32(),
+        .Unknown => 1i32,
+    }
+}
+
+pub layer ProcessRunner.Live(move base_env: Vec<EnvPair>): ProcessRunner needs { std.sys.Process } {
+    fn run(
+        executable: str,
+        arguments: Vec<str>,
+        cwd: Option<str>,
+        env_overrides: Vec<EnvPair>,
+        timeout_seconds: f64,
+    ) -> CommandResult fails { ShellError } {
+        let label = format_command_label(executable, arguments)
+        let cmd = if executable.starts_with("/") {
+            let c = std.sys.command(executable)
+            for a in arguments {
+                std.sys.arg(mut c, a)
+            }
+            c
+        } else {
+            let c = std.sys.command("/usr/bin/env")
+            std.sys.arg(mut c, executable)
+            for a in arguments {
+                std.sys.arg(mut c, a)
+            }
+            c
+        }
+
+        if cwd is .Some(dir) && !dir.is_empty() {
+            std.sys.in_dir(mut cmd, dir)
+        }
+        cmd.env = .Some(merge_env_entries(base_env, env_overrides))
+        if timeout_seconds > 0.0 {
+            let ns = (timeout_seconds * 1_000_000_000.0).to_u64()
+            std.sys.timeout(mut cmd, ns)
+        }
+
+        let output = try {
+            std.sys.Process.run_status(cmd)?
+        } catch {
+            std.sys.IoError { kind, path } => {
+                if kind is .TimedOut {
+                    fail .TimedOut { command: label, timeout_seconds }
+                }
+                fail .LaunchFailed { command: label, message: "$kind ($path)" }
+            },
+        }
+        if output.timed_out {
+            fail .TimedOut { command: label, timeout_seconds }
+        }
+        CommandResult {
+            exit_code: exit_to_code(output.status),
+            stdout: output.stdout,
+            stderr: output.stderr,
+        }
+    }
+}

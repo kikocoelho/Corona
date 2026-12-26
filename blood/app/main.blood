@@ -1,0 +1,225 @@
+/// Native macOS Menu-Bar App (`CoronaApp`) entry point in Blood.
+///
+/// Main thread runs AppKit `[NSApp run]` (`NSStatusItem` + `NSPopover` + IOKit power CFRunLoop);
+/// a structured Blood background worker thread polls the Apple Silicon lid angle sensor (150ms),
+/// refreshes Boxd/Rex status (8s), handles macOS sleep deferral / wake pullback, and pushes JSON
+/// snapshots to the native AppKit popover.
+namespace corona.app
+
+priv fn handle_ui_events(
+    mut ctrl: CoronaController,
+    mut running: bool,
+) needs { MacMenuBarSys, corona.core.Hardware, corona.core.MacHardwareSys, corona.core.ProcessRunner, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    loop {
+        let flag: u8 = 0u8
+        let kind = MacMenuBarSys.poll_event(mut flag)
+        if kind == 0i32 {
+            break
+        }
+        if kind == 1i32 {
+            ctrl.perform_hand_over(false)
+        } else if kind == 2i32 {
+            ctrl.perform_pull_back(false)
+        } else if kind == 3i32 {
+            ctrl.refresh_status()
+            ctrl.push_ui()
+        } else if kind == 4i32 {
+            ctrl.auto_handoff_enabled = flag != 0u8
+            ctrl.push_ui()
+        } else if kind == 5i32 {
+            let on = flag != 0u8
+            ctrl.only_hand_off_busy_agents = on
+            ctrl.config.only_hand_off_busy_agents = on
+            let _ = try ctrl.config.save_to(ctrl.config_file)
+            ctrl.append_timeline(
+                "Config",
+                if on { "Auto hand-off restricted to busy agents" } else { "Auto hand-off includes idle agents" },
+            )
+            ctrl.push_ui()
+        } else if kind == 6i32 {
+            let enable = flag != 0u8
+            let uid = if std.os.target() is .MacOs { corona.core.MacHardwareSys.os_getuid() } else { 0u32 }
+            if enable {
+                let exec_path = if corona.core.is_executable_file("/Applications/Corona.app/Contents/MacOS/CoronaApp") {
+                    "/Applications/Corona.app/Contents/MacOS/CoronaApp"
+                } else {
+                    (try std.sys.Process.self_path()).ok() ?? "/Applications/Corona.app/Contents/MacOS/CoronaApp"
+                }
+                let ok = try {
+                    if (try std.path.parent(ctrl.launch_plist)).ok() is .Some(dir) && !dir.is_empty() {
+                        std.sys.Fs.make_dir_all(dir)?
+                    }
+                    std.sys.write_text(ctrl.launch_plist, "${render_launch_agent_plist(exec_path)}\n")?
+                    let _ = try corona.core.run_cmd("/bin/launchctl", ["bootstrap", "gui/$uid", ctrl.launch_plist.clone()], .None, [], 10.0)
+                    true
+                } catch {
+                    std.sys.IoError { kind, path } => {
+                        ctrl.last_error = .Some("$kind ($path)")
+                        false
+                    },
+                }
+                if ok {
+                    ctrl.append_timeline("Startup", "Enabled Launch at Login (stays in menu bar)")
+                }
+            } else {
+                let _ = try corona.core.run_cmd("/bin/launchctl", ["bootout", "gui/$uid/$LAUNCH_AGENT_LABEL"], .None, [], 10.0)
+                let _ = try std.sys.Fs.remove(ctrl.launch_plist)
+                ctrl.append_timeline("Startup", "Disabled Launch at Login")
+            }
+            ctrl.launch_at_login_enabled = (try std.sys.Fs.exists(ctrl.launch_plist)).ok() ?? false
+            ctrl.push_ui()
+        } else if kind == 7i32 {
+            if !((try std.sys.Fs.exists(ctrl.config_file)).ok() ?? false) {
+                let _ = try ctrl.config.save_to(ctrl.config_file)
+            }
+            if std.os.target() is .MacOs {
+                let _ = corona.core.MacHardwareSys.workspace_open_file(ctrl.config_file)
+            }
+        } else if kind == 8i32 {
+            ctrl.reload_config()
+        } else if kind == 9i32 {
+            running = false
+            break
+        }
+        continue
+    }
+}
+
+priv fn handle_power_events(
+    mut ctrl: CoronaController,
+) needs { MacMenuBarSys, corona.core.Hardware, corona.core.MacPowerSys, corona.core.ProcessRunner, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+    loop {
+        match corona.core.power_gate_poll() {
+            .None => break,
+            .SystemWillSleep { token } => {
+                let should_handoff = ctrl.auto_handoff_enabled
+                    && ctrl.phase == .Local
+                    && !(ctrl.config.ignore_with_external_display && corona.core.has_external_display())
+                if should_handoff {
+                    ctrl.append_timeline("System sleep", "macOS entering sleep — running handoff before sleep")
+                    ctrl.perform_hand_over(true)
+                }
+                corona.core.power_gate_allow_sleep(token)
+            },
+            .SystemDidWake => {
+                std.time.sleep(std.time.seconds(2))
+                ctrl.refresh_status()
+                let is_cloud = match ctrl.active_handoff {
+                    .Some(st) => st.active,
+                    .None => false,
+                }
+                if ctrl.auto_handoff_enabled && is_cloud && !ctrl.is_transitioning {
+                    ctrl.append_timeline("Mac awake", "Pulling cloud session back from ${ctrl.config.vm_name}")
+                    ctrl.perform_pull_back(false)
+                } else {
+                    ctrl.push_ui()
+                }
+            },
+        }
+        continue
+    }
+}
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        corona.core.MacHardwareSys,
+        corona.core.Hardware.Live,
+        corona.core.MacPowerSys,
+        MacMenuBarSys,
+    } {
+        let base_env = corona.core.capture_base_env()
+        provide { corona.core.ProcessRunner.Live(move base_env) } {
+            let all_args = std.os.args()
+            let smoke_seconds: u64 = 0
+            for i in 0..all_args.len() {
+                if all_args[i] == "--smoke-seconds" && i + 1 < all_args.len() {
+                    smoke_seconds = (try std.num.parse_u64(all_args[i + 1])).ok() ?? 0
+                }
+            }
+
+            let config = corona.core.CoronaConfig.load()
+            let home = corona.core.home_dir()
+            let config_file = corona.core.config_path()
+            let state_file = corona.core.state_path()
+            let launch_plist = plist_path()
+
+            enable_on_first_install_if_needed()
+            let launch_enabled = is_launch_at_login_enabled()
+
+            if std.os.target() is .MacOs {
+                let _ = MacMenuBarSys.init()
+                let _ = corona.core.power_gate_start(config.max_sleep_hold_seconds)
+            }
+            defer corona.core.power_gate_stop()
+
+            let stop_flag = std.sync.Atomic.new(false)
+            scope {
+                let worker = fork {
+                    let ctrl = CoronaController.new(
+                        config,
+                        home,
+                        config_file,
+                        state_file,
+                        launch_plist,
+                        launch_enabled,
+                    )
+                    ctrl.sensor_available = ctrl.sensor.open()
+                    if ctrl.sensor_available {
+                        ctrl.lid_angle = ctrl.sensor.read_angle()
+                    }
+                    ctrl.has_external_display = corona.core.has_external_display()
+                    ctrl.push_ui()
+
+                    let running = true
+                    let last_refresh_ns: u64 = 0
+                    let start_ns = std.sys.Clock.now()
+
+                    // Immediate initial status refresh
+                    ctrl.refresh_status()
+                    ctrl.push_ui()
+                    last_refresh_ns = std.sys.Clock.now()
+
+                    while running && !stop_flag.load(.Acquire) {
+                        ctrl.poll_sensor_tick()
+                        handle_ui_events(mut ctrl, mut running)
+                        handle_power_events(mut ctrl)
+
+                        let now = std.sys.Clock.now()
+                        if now - last_refresh_ns >= 8_000_000_000 {
+                            ctrl.refresh_status()
+                            ctrl.push_ui()
+                            last_refresh_ns = std.sys.Clock.now()
+                        }
+
+                        if smoke_seconds > 0 && (now - start_ns) >= smoke_seconds * 1_000_000_000 {
+                            if std.os.target() is .MacOs {
+                                MacMenuBarSys.stop_loop()
+                            }
+                            break
+                        }
+
+                        let cancelled = try {
+                            std.tasks.sleep(std.time.millis(150))?
+                            false
+                        } catch {
+                            std.tasks.Cancelled { .. } => true,
+                        }
+                        if cancelled {
+                            break
+                        }
+                    }
+                    ctrl.sensor.close()
+                }
+
+                if std.os.target() is .MacOs {
+                    MacMenuBarSys.run_loop()
+                }
+                stop_flag.store(true, .Release)
+                std.tasks.Task.join_ok(move worker)
+            }
+            0u8
+        }
+    }
+}

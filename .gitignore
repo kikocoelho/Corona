@@ -1,6 +1,7 @@
 .build/
 .swiftpm/
 dist/
+dist-blood/
 *.xcodeproj
 .DS_Store
 .env

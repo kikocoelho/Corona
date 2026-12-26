@@ -1,0 +1,355 @@
+/// `corona` command-line tool rewritten in Blood.
+namespace corona.cli
+
+pub const VERSION: str = "0.1.1"
+
+priv fn println_out(s: str) needs { std.sys.Stdio } {
+    let _ = try std.sys.Stdio.write_out("$s\n")
+}
+
+priv fn print_usage() needs { std.sys.Stdio } {
+    let usage = """
+        corona $VERSION — Close the lid. Keep coding on Rex + Boxd.
+
+        Usage:
+          corona status [--json]            Show lid angle, boxd VM state, local Rex agents & handoff state
+          corona doctor [--fix]             Verify lid sensor, Rex, Boxd, remote host & path symlink
+          corona up [--dry-run] [--session NAME] [--only-busy]  Hand off active local Rex agents to boxd-rex
+          corona down [options]             Pull work back to local Rex and hibernate boxd-rex
+            --dry-run                       Preview without touching remote VM or git
+            --keep-awake                    Don't hibernate/pause boxd-rex after pulling back
+            --no-apply                      Keep cloud changes on lid-handoff/* branch without applying
+          corona angle [--watch]            Read the MacBook lid angle sensor (degrees)
+          corona config [show|init|set K V] View or edit ~/.config/corona/config.json
+          corona version                    Print version
+        """
+    println_out(usage)
+}
+
+priv fn run_status(args: Vec<str>) -> u8 needs { corona.core.Hardware, corona.core.ProcessRunner, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let as_json = args.contains("--json")
+    let engine = corona.core.HandoffEngine.new(corona.core.CoronaConfig.load())
+    let snap = engine.status(true)
+
+    if as_json {
+        println_out(std.json.encode_pretty(snap))
+        return 0u8
+    }
+
+    let angle_str = match snap.lid_angle {
+        .Some(a) => "${corona.core.format_f64_int(a)}°",
+        .None => "unavailable",
+    }
+    let ext_str = if snap.has_external_display { " (external display connected)" } else { "" }
+    let size_str = match snap.vm_size {
+        .Some(sz) if !sz.is_empty() => " · $sz",
+        _ => "",
+    }
+    println_out("Corona Status")
+    println_out("  Lid angle:        $angle_str$ext_str")
+    println_out("  Boxd VM:          ${snap.vm_name} [${snap.vm_status}]$size_str")
+    if snap.active_handoff is .Some(active) && active.active {
+        println_out("  Active handoff:   YES (${active.sessions.len()} session(s) on ${active.vm_name})")
+        for s in active.sessions {
+            println_out("    • ${s.agent.display_name()}  ${s.cwd}  (remote: ${s.remote_session_id})")
+        }
+    } else {
+        println_out("  Active handoff:   none (working locally)")
+    }
+    println_out("  Local Rex agents: ${snap.local_agents.len()}")
+    for a in snap.local_agents {
+        let state_str = if a.is_mid_turn { "busy" } else { "idle" }
+        let sid = a.agent_session_id ?? "unknown-id"
+        println_out("    • [${a.session_label}] ${a.agent.display_name()} ($state_str) — ${a.cwd} [$sid]")
+    }
+    0u8
+}
+
+priv fn run_doctor(args: Vec<str>) -> u8 needs { corona.core.Hardware, corona.core.ProcessRunner, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let fix = args.contains("--fix")
+    let engine = corona.core.HandoffEngine.new(corona.core.CoronaConfig.load())
+    let checks = engine.doctor(fix)
+
+    let all_ok = true
+    for check in checks {
+        let icon = if check.ok { "✓" } else { "✗" }
+        println_out("$icon ${check.name}: ${check.detail}")
+        if check.fix_hint is .Some(hint) {
+            println_out("    fix: $hint")
+        }
+        if !check.ok {
+            all_ok = false
+        }
+    }
+    if all_ok { 0u8 } else { 1u8 }
+}
+
+priv fn format_progress_line(p: corona.core.HandoffProgress) -> str {
+    let secs = corona.core.pad_left(corona.core.format_f64_fixed1(p.elapsed_seconds), 4)
+    let step = corona.core.pad_right(p.step, 12)
+    "[${secs}s] $step ${p.detail}"
+}
+
+priv fn run_up(args: Vec<str>) -> u8 needs { corona.core.ProcessRunner, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let dry_run = args.contains("--dry-run")
+    let only_busy = args.contains("--only-busy")
+    let session_filter: Option<str> = .None
+    for i in 0..args.len() {
+        if args[i] == "--session" && i + 1 < args.len() {
+            session_filter = .Some(args[i + 1].clone())
+        }
+    }
+
+    let engine = corona.core.HandoffEngine.new(corona.core.CoronaConfig.load())
+    let result = try {
+        engine.hand_over(dry_run, session_filter, only_busy) { progress =>
+            println_out(format_progress_line(progress))
+        }?
+    } catch {
+        corona.core.ShellError.NonZeroExit { command, code, stderr } => {
+            let msg = corona.core.ShellError.NonZeroExit { command, code, stderr }.description()
+            std.sys.Stdio.eprintln("Error: $msg")
+            return 1u8
+        },
+        corona.core.ShellError.TimedOut { command, timeout_seconds } => {
+            let msg = corona.core.ShellError.TimedOut { command, timeout_seconds }.description()
+            std.sys.Stdio.eprintln("Error: $msg")
+            return 1u8
+        },
+        corona.core.ShellError.LaunchFailed { command, message } => {
+            let msg = corona.core.ShellError.LaunchFailed { command, message }.description()
+            std.sys.Stdio.eprintln("Error: $msg")
+            return 1u8
+        },
+        std.json.Bad { at, field, expected, found } => {
+            let msg = std.json.Bad { at, field, expected, found }.format()
+            std.sys.Stdio.eprintln("Error: $msg")
+            return 1u8
+        },
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln("Error: $kind ($path)")
+            return 1u8
+        },
+    }
+
+    if result.skipped_reason is .Some(reason) {
+        println_out("Skipped: $reason")
+        return 0u8
+    }
+    if dry_run {
+        println_out("Dry run complete — would hand over ${result.handed_off_sessions.len()} session(s):")
+        for s in result.handed_off_sessions {
+            let sid = s.agent_session_id ?? "auto"
+            println_out("  • ${s.agent.display_name()} in ${s.cwd} (session: $sid)")
+        }
+        return 0u8
+    }
+    println_out("Handed off ${result.handed_off_sessions.len()} session(s) in ${corona.core.format_f64_fixed1(result.elapsed_seconds)}s.")
+    0u8
+}
+
+priv fn run_down(args: Vec<str>) -> u8 needs { corona.core.ProcessRunner, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let dry_run = args.contains("--dry-run")
+    let keep_awake = args.contains("--keep-awake")
+    let no_apply = args.contains("--no-apply")
+
+    let engine = corona.core.HandoffEngine.new(corona.core.CoronaConfig.load())
+    let result = try {
+        engine.pull_back(dry_run, keep_awake, no_apply) { progress =>
+            println_out(format_progress_line(progress))
+        }?
+    } catch {
+        corona.core.ShellError.NonZeroExit { command, code, stderr } => {
+            let msg = corona.core.ShellError.NonZeroExit { command, code, stderr }.description()
+            std.sys.Stdio.eprintln("Error: $msg")
+            return 1u8
+        },
+        corona.core.ShellError.TimedOut { command, timeout_seconds } => {
+            let msg = corona.core.ShellError.TimedOut { command, timeout_seconds }.description()
+            std.sys.Stdio.eprintln("Error: $msg")
+            return 1u8
+        },
+        corona.core.ShellError.LaunchFailed { command, message } => {
+            let msg = corona.core.ShellError.LaunchFailed { command, message }.description()
+            std.sys.Stdio.eprintln("Error: $msg")
+            return 1u8
+        },
+        std.json.Bad { at, field, expected, found } => {
+            let msg = std.json.Bad { at, field, expected, found }.format()
+            std.sys.Stdio.eprintln("Error: $msg")
+            return 1u8
+        },
+    }
+
+    if result.outcomes.is_empty() {
+        println_out("No active handoff to pull back.")
+        return 0u8
+    }
+
+    for item in result.outcomes {
+        let summary = match item.git_outcome {
+            .NoRemoteChanges => "no git changes",
+            .AppliedCleanly { branch } => "applied cleanly ($branch)",
+            .KeptOnBranch { branch, reason } => "kept on branch $branch — $reason",
+            .NonGitSynced => "non-git workspace",
+        }
+        println_out("  • ${item.session.agent.display_name()} (${item.session.cwd}): $summary")
+    }
+    println_out("Pulled back in ${corona.core.format_f64_fixed1(result.elapsed_seconds)}s. VM status: ${result.vm_final_status}.")
+    0u8
+}
+
+priv fn run_angle(args: Vec<str>) -> u8 needs { corona.core.Hardware, std.sys.Clock, std.sys.Stdio } {
+    let watch = args.contains("--watch")
+    let sensor = corona.core.LidAngleSensor.new()
+    if !sensor.open() {
+        std.sys.Stdio.eprintln("Lid angle sensor not available on this Mac.")
+        return 1u8
+    }
+    defer sensor.close()
+
+    if !watch {
+        if sensor.read_angle() is .Some(angle) {
+            println_out("${corona.core.format_f64_fixed1(angle)}°")
+            return 0u8
+        }
+        std.sys.Stdio.eprintln("Failed to read lid angle.")
+        return 1u8
+    }
+
+    println_out("Watching lid angle (Ctrl+C to stop)...")
+    loop {
+        if sensor.read_angle() is .Some(angle) {
+            let ext = if corona.core.has_external_display() { " [external display]" } else { "" }
+            let formatted = corona.core.pad_left(corona.core.format_f64_fixed1(angle), 5)
+            let _ = try std.sys.Stdio.write_out("\rLid angle: $formatted°$ext   ")
+        }
+        std.time.sleep(std.time.millis(150))
+        if false { break }
+        continue
+    }
+    0u8
+}
+
+priv fn run_config(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let sub = args.get_cloned(0) ?? "show"
+    let config = corona.core.CoronaConfig.load()
+
+    if sub == "init" {
+        try {
+            config.save()?
+        } catch {
+            std.sys.IoError { kind, path } => {
+                std.sys.Stdio.eprintln("Error: $kind ($path)")
+                return 1u8
+            },
+        }
+        println_out("Wrote config to ${corona.core.config_path()}")
+        return 0u8
+    }
+    if sub == "show" {
+        println_out("# ${corona.core.config_path()}")
+        println_out(std.json.encode_pretty(config))
+        return 0u8
+    }
+    if sub == "set" {
+        if args.len() < 3 {
+            std.sys.Stdio.eprintln("Usage: corona config set <key> <value>")
+            return 1u8
+        }
+        let key = args[1]
+        let val = args[2]
+        if key == "vmName" {
+            config.vm_name = val.clone()
+        } else if key == "rexHostLabel" {
+            config.rex_host_label = val.clone()
+        } else if key == "sshHost" {
+            config.ssh_host = val.clone()
+        } else if key == "closeAngleThreshold" {
+            let n = try {
+                std.num.parse_f64(val)?
+            } catch {
+                std.Malformed { .. } => {
+                    std.sys.Stdio.eprintln("Error: Invalid number: $val")
+                    return 1u8
+                },
+            }
+            config.close_angle_threshold = n
+        } else if key == "openAngleThreshold" {
+            let n = try {
+                std.num.parse_f64(val)?
+            } catch {
+                std.Malformed { .. } => {
+                    std.sys.Stdio.eprintln("Error: Invalid number: $val")
+                    return 1u8
+                },
+            }
+            config.open_angle_threshold = n
+        } else if key == "sleepMode" {
+            let .Some(mode) = corona.core.CloudSleepMode.parse(val) else {
+                std.sys.Stdio.eprintln("Error: sleepMode must be 'hibernate' or 'pause'")
+                return 1u8
+            }
+            config.sleep_mode = mode
+        } else if key == "ignoreWithExternalDisplay" {
+            config.ignore_with_external_display = val == "true" || val == "1"
+        } else if key == "onlyHandOffBusyAgents" {
+            config.only_hand_off_busy_agents = val == "true" || val == "1"
+        } else if key == "autoApplyWhenClean" {
+            config.auto_apply_when_clean = val == "true" || val == "1"
+        } else {
+            std.sys.Stdio.eprintln("Unknown config key: $key")
+            return 1u8
+        }
+        try {
+            config.save()?
+        } catch {
+            std.sys.IoError { kind, path } => {
+                std.sys.Stdio.eprintln("Error: $kind ($path)")
+                return 1u8
+            },
+        }
+        println_out("Updated $key = $val")
+        return 0u8
+    }
+    std.sys.Stdio.eprintln("Unknown config subcommand: $sub")
+    1u8
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, corona.core.MacHardwareSys, corona.core.Hardware.Live } {
+        let base_env = corona.core.capture_base_env()
+        provide { corona.core.ProcessRunner.Live(move base_env) } {
+            let all_args = std.os.args()
+            let command = all_args.get_cloned(0) ?? "help"
+            let rest: Vec<str> = []
+            for i in 1..all_args.len() {
+                rest.push(all_args[i].clone())
+            }
+
+            if command == "status" {
+                run_status(rest)
+            } else if command == "doctor" {
+                run_doctor(rest)
+            } else if command == "up" || command == "handover" {
+                run_up(rest)
+            } else if command == "down" || command == "pullback" {
+                run_down(rest)
+            } else if command == "angle" {
+                run_angle(rest)
+            } else if command == "config" {
+                run_config(rest)
+            } else if command == "version" || command == "--version" || command == "-V" {
+                println_out("corona $VERSION")
+                0u8
+            } else if command == "help" || command == "--help" || command == "-h" {
+                print_usage()
+                0u8
+            } else {
+                std.sys.Stdio.eprintln("Unknown command: $command\n")
+                print_usage()
+                1u8
+            }
+        }
+    }
+}
